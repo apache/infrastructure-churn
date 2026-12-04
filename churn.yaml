@@ -30,6 +30,7 @@ logs:
   directories:
     - /var/log/apache2
     - /x1/logs
+    - /x1/log
   pattern: "*.log"
   # Also look in subdirectories.
   recursive: false
