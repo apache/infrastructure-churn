@@ -91,3 +91,10 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   next start skipped whatever was logged in between; a backfill could read the wrong
   file if a rotation happened before it started; and two top lists (slowest paths,
   addresses with faked agents) were filtered on the wrong column.
+
+### Documentation
+
+- `README.md` explains what Churn is and how each part works, with diagrams of the
+  client, the server, the path a request takes and the registration handshake.
+- `RUNBOOK.md` has the procedures: installing the server and clients, approving,
+  upgrading, backups, moving machines, and what to do for each kind of problem.
