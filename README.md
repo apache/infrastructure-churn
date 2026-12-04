@@ -632,6 +632,68 @@ no font, no map tile and no analytics script from anywhere else, and a
 Content-Security-Policy header tells the browser to refuse any such request should
 one ever creep in. Looking at the dashboard tells no third party that you did.
 
+### The lists of where requests come from
+
+The Fleet view and the Machine view both have three lists: networks (autonomous
+systems), network prefixes, and addresses. Networks and prefixes sit side by side
+and the address list, which has the most columns, runs across the full width below.
+
+**Putting a list in order.** The headings of four columns can be clicked: Requests,
+Traffic, Errors and Client types. A click puts that list in the order of that
+column, and a second click on the same heading turns the order around. An arrow next
+to the heading shows which column is in charge and which way round. Each list has
+its own order, and the server does the sorting, because only the top of a list is
+sent to the browser and the top is a different set of origins in every order.
+
+| Order | What it compares | Starts with |
+|-------|------------------|-------------|
+| Requests | the number of requests | the most |
+| Traffic | the bytes sent back | the most |
+| Errors | the share of requests answered with a 4xx or 5xx | the highest share |
+| Client types | a score for who was behind the requests, see below | the lowest score |
+
+**The client type score.** Every request counts for something, depending on what
+kind of client made it:
+
+| Kind of client | Counts |
+|----------------|--------|
+| a real browser | +1.0 |
+| a tool or script | 0.0 |
+| a bot or crawler that says what it is | -0.5 |
+| a faked user agent | -1.0 |
+| other | 0.0 |
+
+An origin's score is the sum over its requests divided by the number of requests,
+so it runs from +1.0 (nothing but real browsers) to -1.0 (nothing but faked user
+agents). The list starts with the lowest score, because those are the origins worth
+a look; click the heading again for the most browser-like ones. Hovering over an
+origin's coloured bar shows the counts and the score.
+
+The two orders that compare a share (Errors and Client types) leave out origins
+with fewer than 10 requests in the period. Without that, an address that sent a
+single request and got a 404 would top the list at 100 %. The card says so next to
+its title while one of these orders is in use. Among origins with the same share,
+the busier one comes first.
+
+**The colours.** The small bar in the Client types column is split by kind of
+client, and a legend above the lists gives the colours: browsers blue, bots and
+crawlers green, tools and scripts yellow, faked user agents red, other grey. The
+same colours are used in the charts of the User agents section.
+
+**Grouping addresses.** The address list has a switch between "One by one" and
+"Grouped by /24 and /56". Grouped, every IPv4 address is filed under its /24 and
+every IPv6 address under its /56, and a row shows how many different addresses of
+that block were seen. This is for the case the other lists miss: a handful of
+neighbouring addresses all doing the same thing, each too quiet to stand out alone,
+inside an announced prefix far too large to single them out. It is a different
+grouping from the announced prefixes of the middle list, and the block sizes are
+fixed. The grouped list can be put in order the same way as the others.
+
+**The share bar.** The User agents section of the Machine view starts with one bar
+across the page, split into the kinds of client by their share of the period. A
+switch chooses whether the shares are of all requests or of the traffic sent, and
+the figures are written out underneath.
+
 ## Security
 
 A summary of what protects what:
@@ -801,7 +863,16 @@ advance.
   packets refused. Run NTP.
 - **Top lists are top lists.** Closed periods keep their busiest entries only. An
   address that made three requests last Tuesday is included in that day's totals but
-  can no longer be looked up individually.
+  can no longer be looked up individually. Putting an origin list in another order
+  rearranges what was kept; it cannot bring back an origin that was too quiet to be
+  kept. What is kept is chosen by requests, by bytes and by faked requests, so a
+  quiet address with nothing but errors may be missing from the order of errors.
+- **Across the fleet, an origin has to stand out somewhere.** For the fleet-wide
+  origin lists every machine first names its own front-runners in the order asked
+  for, eight times as many as the list shows (200 with the default `tables.top_n`
+  of 25). The best of those are then looked up on every machine and added together.
+  The figures shown for an origin are therefore complete, but an origin that no
+  single machine names is not considered, even if it would rank overall.
 - **Fleet-wide top lists get slower with size.** They are computed by asking every
   client's file and adding the answers. With a hundred busy machines the 24-hour
   fleet tables can take a few seconds; the result is cached.

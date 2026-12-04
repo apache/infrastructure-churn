@@ -36,6 +36,19 @@ def db(tmp_path, server_cfg, ipdata):
     s.close()
 
 
+def store_lines(s, client_cfg, lines, now):
+    """Sends these log lines through the client's tally and into a server store."""
+    for seq, packet in enumerate(packets_from(client_cfg, lines), 1):
+        s.ingest(wire.unpack(wire.pack(packet), 1 << 24), seq, now)
+    s.flush()
+
+
+def origin_list(paths, ipdata, now, level="ips", sort="reqs", descending=True, site="", top_n=25):
+    """One of the dashboard's origin lists for the last hour, as it would be sent."""
+    paths = paths if isinstance(paths, list) else [paths]
+    return queries.origins(paths, site, "1h", now, level, sort, descending, top_n, ipdata)
+
+
 def test_requests_arrive_in_the_charts_and_the_top_lists(client_cfg, server_cfg, ipdata, db):
     s, path = db
     now = time.time()
@@ -63,17 +76,25 @@ def test_requests_arrive_in_the_charts_and_the_top_lists(client_cfg, server_cfg,
     assert one["totals"]["requests"] == 5
     assert sorted(row["site"] for row in queries.sites(path)) == ["other.example.org", "www.example.org"]
 
-    tables = queries.tables([path], "", "1h", now, 25, ipdata)
-    top = tables["ips"][0]
+    addresses = origin_list(path, ipdata, now)
+    top = addresses["rows"][0]
     assert (top["ip"], top["reqs"], top["asn"], top["prefix"]) == ("192.0.2.10", 30, 64500, "192.0.2.0/24")
     assert top["as_name"] == "EXAMPLE-ONE" and top["tool"] == 30
-    assert {row["prefix"]: row["reqs"] for row in tables["prefixes"]} == {"192.0.2.0/24": 40, "198.51.100.0/24": 5}
-    assert {row["asn"]: row["reqs"] for row in tables["asns"]} == {64500: 40, 64501: 5}
+    # The share an origin had is worked out against everything the machine served.
+    assert addresses["total"] == {"reqs": 45, "bytes": 30 * 500 + 10 * 1000 + 5 * 1000}
+    prefixes = origin_list(path, ipdata, now, "prefixes")["rows"]
+    assert {row["prefix"]: row["reqs"] for row in prefixes} == {"192.0.2.0/24": 40, "198.51.100.0/24": 5}
+    assert {row["prefix"]: row["ips"] for row in prefixes} == {"192.0.2.0/24": 2, "198.51.100.0/24": 1}
+    networks = origin_list(path, ipdata, now, "asns")["rows"]
+    assert {row["asn"]: row["reqs"] for row in networks} == {64500: 40, 64501: 5}
+
+    tables = queries.tables([path], "", "1h", now, 25)
     assert tables["verdicts"]["tool"]["reqs"] == 35 and tables["verdicts"]["browser"]["reqs"] == 10
     assert tables["uris"][0]["uri"] == "/index.html"
 
-    only_other = queries.tables([path], "other.example.org", "1h", now, 25, ipdata)
-    assert [row["ip"] for row in only_other["ips"]] == ["198.51.100.5"]
+    only_other = origin_list(path, ipdata, now, site="other.example.org")
+    assert [row["ip"] for row in only_other["rows"]] == ["198.51.100.5"]
+    assert only_other["total"]["reqs"] == 5
 
 
 def test_packets_for_the_same_period_add_up(client_cfg, db):
@@ -155,10 +176,11 @@ def test_a_crawler_name_from_the_wrong_network_is_counted_as_faked(client_cfg, i
     for seq, packet in enumerate(packets_from(client_cfg, [log_line(now, agent=googlebot)] * 20), 1):
         s.ingest(packet, seq, now)
     s.flush()
-    tables = queries.tables([path], "", "1h", now, 25, ipdata)
+    tables = queries.tables([path], "", "1h", now, 25)
     assert tables["verdicts"]["fake"]["reqs"] == 20
-    assert tables["ips_fake"][0]["ip"] == "192.0.2.10"
     assert tables["reasons"][0]["reqs"] == 20
+    (address,) = origin_list(path, ipdata, now)["rows"]
+    assert (address["ip"], address["fake"], address["score"]) == ("192.0.2.10", 20, -1.0)
 
 
 def test_a_chrome_that_lacks_the_headers_chrome_sends_is_counted_as_faked(client_cfg, ipdata, db):
@@ -171,11 +193,128 @@ def test_a_chrome_that_lacks_the_headers_chrome_sends_is_counted_as_faked(client
     for seq, packet in enumerate(packets_from(client_cfg, lines), 1):
         s.ingest(packet, seq, now)
     s.flush()
-    tables = queries.tables([path], "", "1h", now, 25, ipdata)
+    tables = queries.tables([path], "", "1h", now, 25)
     assert tables["verdicts"]["fake"]["reqs"] == 8
     assert tables["verdicts"]["browser"]["reqs"] == 5
-    assert [row["ip"] for row in tables["ips_fake"]] == ["198.51.100.9"]
     assert tables["reasons"][0]["code"] == "no-hints"
+    # Each address carries a score for who was behind its requests: -1 is all faked
+    # agents, +1 is all real browsers.
+    scores = {row["ip"]: row["score"] for row in origin_list(path, ipdata, now)["rows"]}
+    assert scores == {"198.51.100.9": -1.0, "198.51.100.10": 1.0}
+
+
+# ------------------------------------------------------- the origin lists --
+
+GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+AHREFS = "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)"
+
+
+def browser_line(when, ip, **extra):
+    return log_line(when, ip=ip, agent=CHROME, sec_ch_ua=CHROME_HINTS, sec_ch_ua_platform='"Windows"',
+                    sec_ch_ua_mobile="?0", **extra)
+
+
+def test_origins_can_be_put_in_order_four_ways(client_cfg, ipdata, db):
+    s, path = db
+    now = time.time()
+    tool, browser, faker, crawler, small = "192.0.2.10", "198.51.100.5", "203.0.113.7", "203.0.113.8", "192.0.2.99"
+    lines = (
+        [log_line(now - 1, ip=tool, size=100) for _ in range(40)]                              # a script
+        + [browser_line(now - 1, browser, size=5000) for _ in range(20)]                       # a real browser
+        + [log_line(now - 1, ip=faker, agent=GOOGLEBOT, status=404) for _ in range(12)]        # not Google at all
+        + [log_line(now - 1, ip=crawler, agent=AHREFS, status=500 if i < 5 else 200) for i in range(15)]
+        + [log_line(now - 1, ip=small, agent=GOOGLEBOT, status=404) for _ in range(3)]         # too few to rank
+    )
+    store_lines(s, client_cfg, lines, now)
+
+    def order(sort, descending=True, level="ips"):
+        answer = origin_list(path, ipdata, now, level, sort, descending)
+        return [row[queries._ORIGIN_KEY[level]] for row in answer["rows"]]
+
+    assert order("reqs") == [tool, browser, crawler, faker, small]
+    assert order("reqs", descending=False) == [small, faker, crawler, browser, tool]
+    assert order("bytes")[0] == browser
+    # By share of errors: all of the faker's requests failed, a third of the crawler's.
+    # The other two had none, and the busier of two equals comes first. The address
+    # with three requests is left out: three requests say nothing about a share.
+    assert order("errors") == [faker, crawler, tool, browser]
+    # By client type: browsers count +1, tools 0, bots -0.5, faked agents -1.
+    assert order("types", descending=False) == [faker, crawler, tool, browser]
+    assert order("types") == [browser, tool, crawler, faker]
+    scores = {row["ip"]: row["score"] for row in origin_list(path, ipdata, now)["rows"]}
+    assert scores == {tool: 0.0, browser: 1.0, crawler: -0.5, faker: -1.0, small: -1.0}
+
+    assert origin_list(path, ipdata, now, sort="errors")["min_requests"] == 10
+    assert origin_list(path, ipdata, now, sort="bytes")["min_requests"] == 0
+
+    # The same orders work one level up. The faker and the crawler share a prefix:
+    # 12 faked and 15 bot requests make (-12 - 7.5) / 27.
+    assert order("types", descending=False, level="prefixes")[0] == "203.0.113.0/24"
+    worst = origin_list(path, ipdata, now, "prefixes", "types", False)["rows"][0]
+    assert worst["score"] == round(-19.5 / 27, 3) and worst["ips"] == 2
+    assert order("errors", level="asns") == [64502, 64500, 64501]
+
+
+def test_addresses_can_be_grouped_into_small_blocks(client_cfg, ipdata, db):
+    s, path = db
+    now = time.time()
+    lines = (
+        [log_line(now - 1, ip="192.0.2.10") for _ in range(5)]
+        + [log_line(now - 1, ip="192.0.2.77", status=404) for _ in range(7)]
+        + [log_line(now - 1, ip="192.0.3.1") for _ in range(2)]
+        # Two addresses in the same /56, and a third in the /56 next door.
+        + [log_line(now - 1, ip="2001:db8:0:1200::1") for _ in range(3)]
+        + [log_line(now - 1, ip="2001:db8:0:12ff:aaaa::9", agent="python-requests/2.32.3") for _ in range(4)]
+        + [log_line(now - 1, ip="2001:db8:0:1300::1")]
+    )
+    store_lines(s, client_cfg, lines, now)
+
+    blocks = {row["block"]: row for row in origin_list(path, ipdata, now, "blocks")["rows"]}
+    assert {name: (row["reqs"], row["ips"]) for name, row in blocks.items()} == {
+        "192.0.2.0/24": (12, 2), "192.0.3.0/24": (2, 1),
+        "2001:db8:0:1200::/56": (7, 2), "2001:db8:0:1300::/56": (1, 1)}
+    assert blocks["192.0.2.0/24"]["e4"] == 7 and blocks["192.0.2.0/24"]["as_name"] == "EXAMPLE-ONE"
+    assert blocks["2001:db8:0:1200::/56"]["agents"] == 2          # curl and python-requests
+    # A block is put in order like any other origin.
+    by_errors = origin_list(path, ipdata, now, "blocks", "errors")
+    assert [row["block"] for row in by_errors["rows"]] == ["192.0.2.0/24"]
+
+
+def test_across_machines_an_origin_is_judged_on_everything_it_did(tmp_path, client_cfg, server_cfg, ipdata, db):
+    one, path_one = db
+    path_two = str(tmp_path / "two.sqlite")
+    two = store.ClientStore(path_two, server_cfg, ipdata, useragents.UAClassifier())
+    now = time.time()
+    shared = "203.0.113.50"
+    try:
+        # On the first machine the address gets nothing but errors.
+        store_lines(one, client_cfg, [log_line(now - 1, ip=shared, status=404) for _ in range(20)]
+                    + [log_line(now - 1, ip="203.0.113.51")], now)
+        # On the second it is a busy, well-behaved visitor, and sixteen others stand
+        # out there instead. With a list of two, the second machine never names it.
+        noisy = [f"198.51.100.{i}" for i in range(1, 17)]
+        store_lines(two, client_cfg, [log_line(now - 1, ip=shared) for _ in range(200)]
+                    + [log_line(now - 1, ip="203.0.113.52")]
+                    + [log_line(now - 1, ip=ip, status=404) for ip in noisy for _ in range(10)], now)
+    finally:
+        two.close()
+    both = [path_one, path_two]
+
+    alone = origin_list(path_one, ipdata, now, sort="errors", top_n=2)["rows"][0]
+    assert (alone["ip"], alone["reqs"], alone["e4"]) == (shared, 20, 20)
+    # Together: 20 errors in 220 requests is 9 %, far behind the sixteen at 100 %.
+    together = origin_list(both, ipdata, now, sort="errors", top_n=2)
+    assert [row["ip"] for row in together["rows"]] == sorted(noisy)[:2]      # equals: in name order
+    assert together["total"]["reqs"] == 21 + 201 + 160
+    busiest = origin_list(both, ipdata, now, top_n=2)["rows"][0]
+    assert (busiest["ip"], busiest["reqs"], busiest["e4"]) == (shared, 220, 20)
+
+    # Three different addresses of that /24 were seen, one of them on both machines,
+    # and both machines saw the same single prefix of the network.
+    block = origin_list(both, ipdata, now, "blocks", top_n=2)["rows"][0]
+    assert (block["block"], block["reqs"], block["ips"]) == ("203.0.113.0/24", 222, 3)
+    network = origin_list(both, ipdata, now, "asns", top_n=2)["rows"][0]
+    assert (network["asn"], network["reqs"], network["prefixes"]) == (64502, 222, 1)
 
 
 # --------------------------------------------------------------- the pool --

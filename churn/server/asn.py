@@ -22,6 +22,7 @@ so an interrupted download can never leave a truncated routing table behind.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
 import logging
@@ -61,6 +62,26 @@ def fallback_prefix(address: str) -> str:
     """The block an unrouted address is filed under: its /24, or /64 for IPv6."""
     try:
         length = 64 if ":" in address else 24
+        return str(ipaddress.ip_network(f"{address}/{length}", strict=False))
+    except ValueError:
+        return "invalid"
+
+
+@functools.lru_cache(maxsize=200_000)
+def address_block(address: str) -> str:
+    """The small block an address sits in: its /24, or its /56 for IPv6.
+
+    This is what the dashboard's "grouped" view of the address list files addresses
+    under. It has nothing to do with routing: a /24 is the smallest block of IPv4 that
+    is handed out as a unit, and a /56 is what a typical IPv6 customer line gets, so
+    addresses that share one very often belong to the same owner. (The fallback for
+    unrouted addresses above uses /64, because there the question is a different one.)
+
+    The answers are remembered, because the query that groups by block asks for the
+    same addresses over and over.
+    """
+    try:
+        length = 56 if ":" in address else 24
         return str(ipaddress.ip_network(f"{address}/{length}", strict=False))
     except ValueError:
         return "invalid"

@@ -65,7 +65,8 @@
     <article class="card wide"><div class="table-wrap" id="fleet-machines"></div></article>
     <h2>Where requests come from, across the fleet</h2>
     <p class="section-note" id="fleet-tables-note"></p>
-    <div class="grid tables" id="fleet-tables"></div>
+    <div class="legend origin-legend" id="fleet-origin-legend"></div>
+    <div class="grid tables origins" id="fleet-tables"></div>
   </section>
 
   <!-- ============================================================ machine -->
@@ -89,13 +90,22 @@
 
       <h2 id="h-origins">Request origins</h2>
       <p class="section-note">Addresses are grouped by the network prefix that announces them in BGP and by the
-        autonomous system (AS) that owns it. An address no announcement covers is filed under its own /24 (or /64 for IPv6).</p>
-      <div class="grid tables" id="origin-tables"></div>
+        autonomous system (AS) that owns it. An address no announcement covers is filed under its own /24 (or /64 for IPv6).
+        The address list can also be grouped into small blocks, a /24 for IPv4 and a /56 for IPv6, which shows a handful of
+        neighbouring addresses doing the same thing as one row.</p>
+      <p class="section-note">Click the heading of <strong>Requests</strong>, <strong>Traffic</strong>, <strong>Errors</strong>
+        or <strong>Client types</strong> to put a list in that order, and once more to turn the order around. For client types
+        every origin gets a score: a browser request counts +1, a tool or script 0, a bot &minus;0.5 and a faked user agent
+        &minus;1, and the sum is divided by the origin's requests. The lowest scores come first. In the order of errors and of
+        client types, origins with only a few requests are left out, because one failed request out of two says very little.</p>
+      <div class="legend origin-legend" id="origin-legend"></div>
+      <div class="grid tables origins" id="origin-tables"></div>
 
       <h2 id="h-agents">User agents</h2>
       <p class="section-note">Every request is sorted into one of five kinds: a real <strong>browser</strong>, a
         <strong>bot</strong> that says what it is, a <strong>tool</strong> or script, a <strong>faked</strong> user agent
         (it claims to be a browser or a well-known crawler, and something contradicts that), or <strong>other</strong>.</p>
+      <div id="agent-share"></div>
       <div class="grid three" id="agent-charts"></div>
       <div class="grid tables chart-gap" id="agent-tables"></div>
 

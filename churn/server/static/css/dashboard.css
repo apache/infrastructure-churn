@@ -195,6 +195,9 @@ main { padding: 8px 24px 40px; max-width: 1800px; margin: 0 auto; }
 /* applications: both servers in one card, then the CPU and memory charts */
 .grid.apps { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr); }
 .grid.tables { grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
+/* where requests come from: networks and prefixes side by side, and the address
+   list, which has the most columns, across the full width below them */
+.grid.origins { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .card {
   background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
   padding: 12px 14px 10px; min-width: 0; position: relative;
@@ -252,6 +255,17 @@ td.key .k { display: block; overflow: hidden; text-overflow: ellipsis; white-spa
 td.key .sub { display: block; color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 td.key .share { display: block; height: 3px; border-radius: 2px; background: var(--series-1); margin-top: 3px; opacity: .55; }
 .empty-row td { color: var(--muted); text-align: center; padding: 14px; }
+/* a column heading that puts the table in that column's order */
+th .sort {
+  font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer;
+  display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap;
+}
+th .sort:hover { color: var(--text-primary); }
+th .sort .arrow { font-size: 9px; color: var(--muted); }
+th[aria-sort] .sort { color: var(--text-primary); font-weight: 600; }
+th[aria-sort] .sort .arrow { color: var(--text-primary); }
+th .sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.table-wrap.busy { opacity: .5; transition: opacity .2s .15s; }
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .tag { display: inline-block; font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--wash); color: var(--text-secondary); margin-left: 6px; font-family: var(--font); vertical-align: 1px; }
 
@@ -272,6 +286,14 @@ td.key .share { display: block; height: 3px; border-radius: 2px; background: var
 .segbar > div.dark-text { color: #0b0b0b; }
 .segbar > div.no-label { padding: 0; }
 .status-bar .legend { margin-top: 8px; }
+.segbar:empty { background: var(--wash); }
+/* the share of each client type, across the top of the user agent section */
+.share-card { margin-bottom: 12px; }
+.share-card .segbar { margin: 6px 0 10px; }
+.share-card .segbar > div { min-width: 3px; overflow: hidden; }
+.share-card .legend { margin-bottom: 2px; }
+.legend.origin-legend { margin: 0 0 10px; }
+.legend-title, .legend-note { color: var(--muted); }
 
 /* footer */
 .footer { padding: 14px 24px 30px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); }
@@ -288,6 +310,7 @@ td.key .share { display: block; height: 3px; border-radius: 2px; background: var
   .apps-card .app + .app { border-top: 0; margin-top: 0; padding-top: 0; border-left: 1px solid var(--grid); padding-left: 24px; }
 }
 @media (max-width: 1100px) {
+  .grid.origins { grid-template-columns: 1fr; }
   .overview { grid-template-columns: minmax(200px, 1.2fr) repeat(2, minmax(0, 1fr)); }
   .overview .hero { grid-row: span 4; }
   .apps-card { display: flex; }
@@ -305,7 +328,7 @@ td.key .share { display: block; height: 3px; border-radius: 2px; background: var
     border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
   }
   main { padding: 8px 12px 30px; }
-  .grid, .grid.two, .grid.tables, .grid.three, .grid.apps { grid-template-columns: 1fr; }
+  .grid, .grid.two, .grid.tables, .grid.origins, .grid.three, .grid.apps { grid-template-columns: 1fr; }
   .card.span2 { grid-column: auto; }
   .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .overview .hero { grid-column: 1 / -1; grid-row: auto; }

@@ -83,7 +83,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 
 - `tools/genlog.py` writes realistic access logs for trying Churn out, including a
   flooding address and a group of clients with faked user agents.
-- A pytest suite (68 tests) covering signing, log following, tallying, the path from
+- A pytest suite (73 tests) covering signing, log following, tallying, the path from
   a log line to a dashboard query, detection, the registry, the client's restart
   behaviour and the web layer's access rules. It uses no network.
 - Fixed while writing the tests: a complete log line longer than `max_line_bytes`
@@ -112,3 +112,31 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   checks when files in their part of the tree change. The client's jobs run without
   the server's dependencies installed, and one extra client job checks that the
   server still reads the packets the client builds.
+
+### Origin lists, client types and site names
+
+- The three lists of where requests come from (networks, prefixes, addresses) can
+  be put in order by requests, by traffic, by the share of errors, or by client
+  types, on the Fleet view and on the Machine view. Click a column heading to sort
+  by it and click it again to turn the order around. The sorting is done by the
+  server, through a new `/api/origins` call, so that each order shows its own top
+  of the list.
+- The order by client types uses a score per origin: +1.0 for each real browser
+  request, 0.0 for a tool or script, -0.5 for a bot or crawler, -1.0 for a faked
+  user agent, divided by the origin's requests. The lowest scores come first.
+- The orders by errors and by client types leave out origins with fewer than 10
+  requests in the period, and the card says so.
+- A legend above the lists explains the colours of the client type bars.
+- The address list can be grouped by /24 (IPv4) and /56 (IPv6), with the number of
+  different addresses seen in each block.
+- The address list runs across the full width, below networks and prefixes, to make
+  room for a new Errors column. Its "By requests / By traffic / Faked agents" switch
+  is gone; the column headings do that job now.
+- The User agents section starts with a bar that shows each client type's share of
+  the period, by requests or by traffic.
+- The share an origin has of a period is now worked out against everything the
+  machine served, not against what happened to be in the user agent lists.
+- Fleet-wide origin lists look every listed origin up on every machine, so its
+  figures are complete. The number of prefixes of a network and of addresses in a
+  block is counted across machines instead of added up, which used to count the
+  same prefix once per machine.

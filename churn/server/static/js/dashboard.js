@@ -14,22 +14,48 @@
                         '24h': 'the last 24 hours', '7d': 'the last 7 days', '30d': 'the last 30 days' };
   const SERIES_EVERY = { '15m': 5, '1h': 5, '6h': 30, '24h': 30, '7d': 120, '30d': 120 };   // seconds
   const TABLES_EVERY = { '15m': 20, '1h': 30, '6h': 60, '24h': 60, '7d': 180, '30d': 180 };
+  // The five kinds of client, always in these colours: in the charts, in the small
+  // bars of the origin lists and in the share bar. "dark" marks the colours that
+  // need dark lettering on top of them.
   const KINDS = [
     { key: 'browser', label: 'Browsers', color: 'series-1' },
     { key: 'bot', label: 'Bots and crawlers', color: 'series-3' },
-    { key: 'tool', label: 'Tools and scripts', color: 'series-4' },
+    { key: 'tool', label: 'Tools and scripts', color: 'series-4', dark: true },
     { key: 'fake', label: 'Faked user agents', color: 'series-8' },
-    { key: 'other', label: 'Other', color: 'muted' },
+    { key: 'other', label: 'Other', color: 'muted', dark: true },
   ];
+  // As a CSS variable, so that the colour follows the light and dark theme by itself.
+  const kindColor = (kind) => `var(--${kind.color})`;
+
+  // The origin lists: which there are, which card each lives in on the two views
+  // that show them, and which way round each order starts. The first three orders
+  // start with the largest. Client types start with the lowest score, because the
+  // origins worth a look are the ones full of faked agents and bots.
+  const ORIGIN_TABLES = ['asns', 'prefixes', 'ips'];
+  const ORIGIN_CARDS = {
+    fleet: { asns: 'fleetAsns', prefixes: 'fleetPrefixes', ips: 'fleetIps' },
+    machine: { asns: 'asns', prefixes: 'prefixes', ips: 'ips' },
+  };
+  const LARGEST_FIRST = { reqs: true, bytes: true, errors: true, types: false };
+  const TYPES_SORT_TITLE = 'Sort by client types. Every origin gets a score: +1 for each browser request, ' +
+    '0 for a tool, −0.5 for a bot, −1 for a faked user agent, divided by its number of requests.';
+  const originState = () => ({
+    level: 'ips',        // the address list: 'ips' one by one, 'blocks' grouped by /24 and /56
+    sort: Object.fromEntries(ORIGIN_TABLES.map((t) => [t, { by: 'reqs', desc: true }])),
+    data: {},            // the last answer for each list
+    ticket: {},          // to tell a late answer from the one that is wanted now
+  });
   const SEVERITY_RANK = { critical: 0, warning: 1, notice: 2 };
   const bySeverity = (a, b) => (b.active - a.active) || (SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]) || (b.last_seen - a.last_seen);
   const KIND_LABEL = { browser: 'browser', bot: 'bot', tool: 'tool', fake: 'faked', other: 'other' };
 
   const state = {
     view: 'fleet', client: 'all', site: '', range: '1h',
-    overview: null, findingsState: 'active', addressMode: 'ips',
+    overview: null, findingsState: 'active',
     loaded: {},          // what was last fetched and when, to decide what is due
-    tables: null, fleetTables: null,
+    tables: null,
+    origins: { fleet: originState(), machine: originState() },
+    shareBy: 'reqs',     // the share bar of client types: by 'reqs' or by 'bytes'
   };
   const C = {};          // charts, by name
   const cards = {};      // their cards, by name
@@ -156,10 +182,27 @@
     fillChartTable(name);
   }
 
-  /* columns: [{ label, num, cls, cell(row) -> node or text }] */
+  /* columns: [{ label, num, cls, cell(row) -> node or text, sort, sortTitle }]
+     A column with "sort" gets a heading that can be clicked, when the options carry
+     onSort(key). options.sort = { by, desc } says which order the rows are in now. */
+  function headCell(column, o) {
+    const th = h('th', { class: column.num ? 'num' : '' });
+    if (!column.sort || !o.onSort) {
+      th.textContent = column.label;
+      return th;
+    }
+    const active = !!o.sort && o.sort.by === column.sort;
+    if (active) th.setAttribute('aria-sort', o.sort.desc ? 'descending' : 'ascending');
+    th.append(h('button', {
+      type: 'button', class: 'sort', 'data-sort': column.sort,
+      title: (column.sortTitle || `Sort by ${column.label.toLowerCase()}.`) + (active ? ' Click to turn the order around.' : ''),
+      onclick: () => o.onSort(column.sort),
+    }, column.label, h('span', { class: 'arrow', 'aria-hidden': 'true', text: active ? (o.sort.desc ? '▼' : '▲') : '↕' })));
+    return th;
+  }
   function renderTable(container, columns, rows, options) {
     const o = options || {};
-    const head = h('thead', {}, h('tr', {}, columns.map((c) => h('th', { class: c.num ? 'num' : '', text: c.label }))));
+    const head = h('thead', {}, h('tr', {}, columns.map((c) => headCell(c, o))));
     const body = h('tbody');
     if (!rows || !rows.length) {
       body.append(h('tr', { class: 'empty-row' }, h('td', { colspan: columns.length, text: o.empty || 'Nothing to show yet' })));
@@ -176,7 +219,15 @@
       if (o.onRow) tr.addEventListener('click', (e) => { if (!e.target.closest('button, a')) o.onRow(row); });
       body.append(tr);
     }
+    // The table is built anew every time. If the keyboard was on one of its sort
+    // headings, put it back on the same heading of the new table.
+    const focused = document.activeElement;
+    const refocus = focused && container.contains(focused) ? focused.getAttribute('data-sort') : null;
     container.replaceChildren(h('table', { class: 'data ' + (o.cls || '') }, head, body));
+    if (refocus) {
+      const again = container.querySelector(`button.sort[data-sort="${refocus}"]`);
+      if (again) again.focus();
+    }
   }
   function keyCell(main, sub, share, tag) {
     const bar = h('span', { class: 'share' });
@@ -193,18 +244,27 @@
       if (!n) continue;
       const seg = h('span');
       seg.style.width = (100 * n) / total + '%';
-      seg.style.background = Charts.color(k.color);
+      seg.style.background = kindColor(k);
       bar.append(seg);
       parts.push(`${k.label}: ${fmt.compact(n)}`);
     }
+    if (row.score != null) parts.push(`score ${row.score > 0 ? '+' : ''}${row.score.toFixed(2)}`.replace('-', '−'));
     bar.title = parts.join(', ');
     return bar;
   }
-  function tableCard(parent, name, title, sub, extra) {
+  /* The row of coloured squares that says what the colours of those bars mean. */
+  function kindLegend(target) {
+    target.replaceChildren(h('span', { class: 'legend-title', text: 'Client types:' }), ...KINDS.map((k) => {
+      const square = h('span', { class: 'key-rect' });
+      square.style.background = kindColor(k);
+      return h('span', { class: 'legend-item' }, square, k.label);
+    }));
+  }
+  function tableCard(parent, name, title, sub, extra, wide) {
     const subEl = h('span', { class: 'card-sub', text: sub || '' });
     const head = h('header', { class: 'card-head' }, h('h3', { text: title }), subEl, extra || null);
     const wrap = h('div', { class: 'table-wrap' });
-    parent.append(h('article', { class: 'card' }, head, wrap));
+    parent.append(h('article', { class: 'card' + (wide ? ' wide' : '') }, head, wrap));
     cards[name] = { wrap, sub: subEl };
     return wrap;
   }
@@ -441,10 +501,9 @@
     timeChart(parent, 'fleetTraffic', 'Traffic sent', 'response bytes per second, all machines', {
       series: [{ key: 'bps', label: 'Sent', color: 'series-3' }], format: fmt.rate, bytes: true, height: 220 });
     const tables = $('fleet-tables');
-    tableCard(tables, 'fleetAsns', 'Networks (autonomous systems)', '');
-    tableCard(tables, 'fleetPrefixes', 'Network prefixes', '');
-    tableCard(tables, 'fleetIps', 'Addresses', '');
-    tableCard(tables, 'fleetAgents', 'User agents', '');
+    kindLegend($('fleet-origin-legend'));
+    buildOriginCards('fleet', tables);
+    tableCard(tables, 'fleetAgents', 'User agents', '', null, true);
   }
   async function loadFleetSeries() {
     buildFleet();
@@ -473,43 +532,90 @@
   }
   async function loadFleetTables() {
     buildFleet();
-    const data = await api(`api/tables?client=all&range=${state.range}`);
-    $('fleet-tables-note').textContent = `Added up over every machine, for ${RANGE_LABEL[state.range]} (counted from ${when(data.since)}).`;
-    renderOriginTables(data, { asns: cards.fleetAsns.wrap, prefixes: cards.fleetPrefixes.wrap, ips: cards.fleetIps.wrap }, 'ips');
+    const [data] = await Promise.all([api(`api/tables?client=all&range=${state.range}`), loadOrigins('fleet')]);
+    $('fleet-tables-note').textContent = `Added up over every machine, for ${RANGE_LABEL[state.range]} (counted from ${when(data.since)}). ` +
+      'Click the heading of Requests, Traffic, Errors or Client types to put a list in that order, and once more to turn it around.';
     renderAgents(cards.fleetAgents.wrap, data);
   }
 
   // ------------------------------------------------------- origin tables --
-  function renderOriginTables(data, targets, addressMode) {
-    const total = Object.values(data.verdicts || {}).reduce((acc, v) => acc + v.reqs, 0) || 1;
-    const errors = (r) => fmt.pct(pct(r.e4 + r.e5, r.reqs));
-    renderTable(targets.asns, [
-      { label: 'Network', cls: 'key', cell: (r) => keyCell(r.as_name, r.asn > 0 ? 'AS' + r.asn : '', pct(r.reqs, total)) },
-      { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
-      { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
-      { label: 'Prefixes', num: true, cell: (r) => fmt.compact(r.prefixes) },
-      { label: 'Errors', num: true, cell: errors },
-      { label: 'Client types', cell: mixBar },
-    ], data.asns);
-    renderTable(targets.prefixes, [
-      { label: 'Prefix', cls: 'key', cell: (r) => keyCell(r.prefix, r.as_name + (r.asn > 0 ? ' · AS' + r.asn : ''), pct(r.reqs, total)) },
-      { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
-      { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
-      { label: 'Addresses', num: true, cell: (r) => fmt.compact(r.ips) },
-      { label: 'Errors', num: true, cell: errors },
-      { label: 'Client types', cell: mixBar },
-    ], data.prefixes);
-    const mode = addressMode || 'ips';
-    renderTable(targets.ips, [
-      { label: 'Address', cls: 'key', cell: (r) => keyCell(r.ip, (r.known ? r.known + ' · ' : '') + r.as_name + (r.asn > 0 ? ' · AS' + r.asn : ''),
-        pct(mode === 'ips_bytes' ? r.bytes : r.reqs, mode === 'ips_bytes' ? (data[mode][0] || {}).bytes : total)) },
-      { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
-      { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
-      { label: 'Avg time', num: true, cell: (r) => fmt.ms(r.avg_ms) },
-      { label: 'User agents', num: true, cell: (r) => (r.agents_capped ? '150+' : r.agents) },
-      { label: 'Faked', num: true, cell: (r) => (r.fake ? fmt.compact(r.fake) : '–') },
-      { label: 'Client types', cell: mixBar },
-    ], data[mode]);
+  /* Three lists of where requests come from, on the Fleet view and on the Machine
+     view. Each list is fetched on its own, in the order its heading asks for: the
+     server does the sorting, because it only sends the top of each list and the top
+     is a different set of origins in every order. */
+  function buildOriginCards(scope, parent) {
+    const names = ORIGIN_CARDS[scope];
+    const o = state.origins[scope];
+    tableCard(parent, names.asns, 'Networks (autonomous systems)', '');
+    tableCard(parent, names.prefixes, 'Network prefixes', '');
+    tableCard(parent, names.ips, 'Addresses', '', seg([['ips', 'One by one'], ['blocks', 'Grouped by /24 and /56']], o.level,
+      (level) => { o.level = level; reloadOrigin(scope, 'ips'); }), true);
+  }
+  async function loadOrigin(scope, table) {
+    const o = state.origins[scope];
+    const sort = o.sort[table];
+    const level = table === 'ips' ? o.level : table;
+    const who = scope === 'fleet' ? 'client=all' : `client=${state.client}&site=${encodeURIComponent(state.site)}`;
+    const ticket = (o.ticket[table] = (o.ticket[table] || 0) + 1);
+    const data = await api(`api/origins?${who}&range=${state.range}&level=${level}&sort=${sort.by}&order=${sort.desc ? 'desc' : 'asc'}`);
+    if (o.ticket[table] !== ticket) return;     // something else has been asked for since
+    o.data[table] = data;
+    renderOrigin(scope, table);
+  }
+  function loadOrigins(scope) {
+    return Promise.all(ORIGIN_TABLES.map((table) => loadOrigin(scope, table)));
+  }
+  /* After a click: dim the list until its new answer is there. */
+  function reloadOrigin(scope, table) {
+    const wrap = cards[ORIGIN_CARDS[scope][table]].wrap;
+    wrap.classList.add('busy');
+    loadOrigin(scope, table).then(() => showError(''), (e) => { wrap.classList.remove('busy'); showError(e.message); });
+  }
+  function sortOrigin(scope, table, by) {
+    const sort = state.origins[scope].sort;
+    // The heading that is already in charge turns its order around; any other one
+    // starts the way that is most useful for it.
+    sort[table] = sort[table].by === by ? { by, desc: !sort[table].desc } : { by, desc: LARGEST_FIRST[by] };
+    reloadOrigin(scope, table);
+  }
+  function renderOrigin(scope, table) {
+    const data = state.origins[scope].data[table];
+    const card = cards[ORIGIN_CARDS[scope][table]];
+    if (!data || !card) return;
+    card.wrap.classList.remove('busy');
+    // The thin bar under each name: the origin's share of everything in the period,
+    // in bytes when the list is in order of traffic and in requests otherwise.
+    const share = (r) => (data.sort === 'bytes' ? pct(r.bytes, data.total.bytes) : pct(r.reqs, data.total.reqs));
+    const network = (r) => r.as_name + (r.asn > 0 ? ' · AS' + r.asn : '');
+    const col = {
+      reqs: { label: 'Requests', num: true, sort: 'reqs', sortTitle: 'Sort by the number of requests.', cell: (r) => fmt.compact(r.reqs) },
+      bytes: { label: 'Traffic', num: true, sort: 'bytes', sortTitle: 'Sort by the amount of traffic sent back.', cell: (r) => fmt.bytes(r.bytes) },
+      errors: { label: 'Errors', num: true, sort: 'errors', sortTitle: 'Sort by the share of requests that were answered with an error (4xx or 5xx).',
+                cell: (r) => fmt.pct(pct(r.e4 + r.e5, r.reqs)) },
+      types: { label: 'Client types', sort: 'types', sortTitle: TYPES_SORT_TITLE, cell: mixBar },
+      agents: { label: 'User agents', num: true, cell: (r) => (r.agents_capped ? '150+' : r.agents) },
+      fake: { label: 'Faked', num: true, cell: (r) => (r.fake ? fmt.compact(r.fake) : '–') },
+    };
+    const columns = {
+      asns: [
+        { label: 'Network', cls: 'key', cell: (r) => keyCell(r.as_name, r.asn > 0 ? 'AS' + r.asn : '', share(r)) },
+        col.reqs, col.bytes, { label: 'Prefixes', num: true, cell: (r) => fmt.compact(r.prefixes) }, col.errors, col.types],
+      prefixes: [
+        { label: 'Prefix', cls: 'key', cell: (r) => keyCell(r.prefix, network(r), share(r)) },
+        col.reqs, col.bytes, { label: 'Addresses', num: true, cell: (r) => fmt.compact(r.ips) }, col.errors, col.types],
+      ips: [
+        { label: 'Address', cls: 'key', cell: (r) => keyCell(r.ip, (r.known ? r.known + ' · ' : '') + network(r), share(r)) },
+        col.reqs, col.bytes, col.errors, { label: 'Avg time', num: true, cell: (r) => fmt.ms(r.avg_ms) }, col.agents, col.fake, col.types],
+      blocks: [
+        { label: 'Block', cls: 'key', cell: (r) => keyCell(r.block, network(r), share(r)) },
+        col.reqs, col.bytes, col.errors, { label: 'Addresses', num: true, cell: (r) => fmt.compact(r.ips) }, col.agents, col.fake, col.types],
+    }[data.level];
+    renderTable(card.wrap, columns, data.rows, {
+      cls: 'origins', sort: { by: data.sort, desc: data.order === 'desc' }, onSort: (by) => sortOrigin(scope, table, by),
+      empty: data.min_requests ? `No origin with ${data.min_requests} requests or more in this period` : 'Nothing to show yet',
+    });
+    // Sorting by a share leaves out origins too small for a share to mean much.
+    card.sub.textContent = `counted from ${when(data.since)}` + (data.min_requests ? `, ${data.min_requests} requests or more` : '');
   }
   function renderAgents(target, data) {
     const total = Object.values(data.verdicts || {}).reduce((acc, v) => acc + v.reqs, 0) || 1;
@@ -578,12 +684,10 @@
     barChart(bars, 'methods', 'Methods and protocols', '', { format: fmt.compact, color: 'series-7', categoryLabel: 'Method or protocol', valueLabel: 'Requests' });
     barChart(bars, 'histogram', 'Processing time distribution', 'requests by how long they took', { format: fmt.compact, color: 'series-3', categoryLabel: 'Up to', valueLabel: 'Requests' });
 
-    const origins = $('origin-tables');
-    tableCard(origins, 'asns', 'Networks (autonomous systems)', '');
-    tableCard(origins, 'prefixes', 'Network prefixes', '');
-    tableCard(origins, 'ips', 'Addresses', '', seg([['ips', 'By requests'], ['ips_bytes', 'By traffic'], ['ips_fake', 'Faked agents']], state.addressMode,
-      (mode) => { state.addressMode = mode; if (state.tables) renderMachineTables(state.tables); }));
+    kindLegend($('origin-legend'));
+    buildOriginCards('machine', $('origin-tables'));
 
+    buildAgentShare($('agent-share'));
     const agents = $('agent-charts');
     timeChart(agents, 'kinds', 'Requests by client type', 'per second', { stacked: true, format: fmt.rps, showTotal: true, tipOrder: 'reverse',
       series: KINDS.map((k) => ({ key: 'v_' + k.key, label: k.label, color: k.color })) }, { span2: true });
@@ -670,12 +774,54 @@
     for (const name of ['status', 'methods', 'histogram', 'kindTotals']) fillChartTable(name);
   }
 
+  /* One tall bar across the top of the user agent section: what share of the period
+     each kind of client had, by requests or by traffic. */
+  function buildAgentShare(parent) {
+    const sub = h('span', { class: 'card-sub' });
+    const pick = seg([['reqs', 'By requests'], ['bytes', 'By traffic']], state.shareBy, (by) => { state.shareBy = by; renderAgentShare(); });
+    const bar = h('div', { class: 'segbar', role: 'img' });
+    const legend = h('div', { class: 'legend' });
+    parent.append(h('article', { class: 'card share-card' },
+      h('header', { class: 'card-head' }, h('h3', { text: 'Share of each client type' }), sub, pick), bar, legend));
+    cards.agentShare = { sub, bar, legend };
+  }
+  function renderAgentShare() {
+    const card = cards.agentShare;
+    const data = state.tables;
+    if (!card || !data) return;
+    const bytes = state.shareBy === 'bytes';
+    const amount = (n) => (bytes ? fmt.bytes(n) : `${fmt.compact(n)} request${n === 1 ? '' : 's'}`);
+    const counted = KINDS.map((k) => ({ kind: k, n: (data.verdicts[k.key] || {})[state.shareBy] || 0 }));
+    const total = counted.reduce((sum, c) => sum + c.n, 0);
+    card.sub.textContent = total
+      ? `of ${bytes ? 'the traffic sent' : 'all requests'} in ${RANGE_LABEL[state.range]}, counted from ${when(data.since)}`
+      : 'nothing was counted in this period';
+    const pieces = [], keys = [], spoken = [];
+    for (const { kind, n } of counted) {
+      const part = pct(n, total);
+      if (n) {
+        // A slice too narrow for its number goes without; the legend below has it.
+        const piece = h('div', { class: (kind.dark ? 'dark-text ' : '') + (part < 6 ? 'no-label' : ''),
+                                 title: `${kind.label}: ${fmt.pct(part)} (${amount(n)})`, text: part < 6 ? '' : fmt.pct(part) });
+        piece.style.flex = `${part} 1 0`;
+        piece.style.background = kindColor(kind);
+        pieces.push(piece);
+      }
+      if (!n && kind.key === 'other') continue;      // rarely there; say nothing when it is not
+      const square = h('span', { class: 'key-rect' });
+      square.style.background = kindColor(kind);
+      keys.push(h('span', { class: 'legend-item' }, square, kind.label,
+        h('span', { class: 'legend-value', text: fmt.pct(part) }), h('span', { class: 'legend-note', text: amount(n) })));
+      spoken.push(`${kind.label} ${fmt.pct(part)}`);
+    }
+    card.bar.replaceChildren(...pieces);
+    card.bar.setAttribute('aria-label', total ? 'Share of each client type: ' + spoken.join(', ') : 'No requests in this period');
+    card.legend.replaceChildren(...keys);
+  }
+
   function renderMachineTables(data) {
     state.tables = data;
-    const since = `counted from ${when(data.since)}`;
-    cards.asns.sub.textContent = since;
-    cards.prefixes.sub.textContent = since;
-    renderOriginTables(data, { asns: cards.asns.wrap, prefixes: cards.prefixes.wrap, ips: cards.ips.wrap }, state.addressMode);
+    renderAgentShare();
     renderAgents(cards.agents.wrap, data);
     const fakeTotal = (data.verdicts.fake || {}).reqs || 1;
     renderTable(cards.uaFake.wrap, [
@@ -719,7 +865,10 @@
   }
   async function loadMachineTables() {
     buildMachine();
-    renderMachineTables(await api(`api/tables?client=${state.client}&site=${encodeURIComponent(state.site)}&range=${state.range}`));
+    const [data] = await Promise.all([
+      api(`api/tables?client=${state.client}&site=${encodeURIComponent(state.site)}&range=${state.range}`),
+      loadOrigins('machine')]);
+    renderMachineTables(data);
   }
   async function loadMachineFindings() {
     const data = await api(`api/findings?client=${state.client}&state=active`);

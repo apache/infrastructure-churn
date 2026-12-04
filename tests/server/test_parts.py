@@ -67,6 +67,16 @@ def test_unrouted_addresses_get_a_small_block_of_their_own():
     assert asn.fallback_prefix("2001:db8:1:2:3:4:5:6") == "2001:db8:1:2::/64"
 
 
+def test_addresses_are_grouped_by_their_24_or_56():
+    assert asn.address_block("203.0.113.77") == "203.0.113.0/24"
+    assert asn.address_block("203.0.113.255") == "203.0.113.0/24"
+    assert asn.address_block("2001:db8:1:2ff:3:4:5:6") == "2001:db8:1:200::/56"
+    assert asn.address_block("2001:db8:1:300::1") == "2001:db8:1:300::/56"
+    # Whatever a log line claims to be an address, the grouping must not fall over it.
+    assert asn.address_block("not an address") == "invalid"
+    assert asn.address_block("") == "invalid"
+
+
 def test_private_addresses_are_recognised():
     for address in ("10.1.2.3", "192.168.0.9", "127.0.0.1", "::1", "fe80::1"):
         assert asn.is_local(address)

@@ -67,7 +67,7 @@ async def test_nothing_of_the_dashboard_is_served_without_a_login(server):
     assert page.status_code in (302, 303, 307)
     assert "/auth" in page.headers["Location"]
     for path in ("/static/js/dashboard.js", "/static/css/dashboard.css", "/api/overview", "/api/me",
-                 "/api/admin/clients", "/api/findings", "/api/health"):
+                 "/api/admin/clients", "/api/findings", "/api/health", "/api/tables", "/api/origins"):
         response = await client.get(path, headers=API, scheme="https")
         assert response.status_code in (401, 403), path
         assert b"Churn" not in await response.get_data()
@@ -76,7 +76,7 @@ async def test_nothing_of_the_dashboard_is_served_without_a_login(server):
 async def test_a_login_without_root_gets_nothing(server):
     client = server.app.test_client()
     await login(client, server.app, "alice", root=False)
-    for path in ("/", "/static/js/dashboard.js", "/api/overview", "/api/admin/clients"):
+    for path in ("/", "/static/js/dashboard.js", "/api/overview", "/api/admin/clients", "/api/origins"):
         response = await client.get(path, headers=API, scheme="https")
         assert response.status_code == 403, path
     response = await client.post("/api/admin/clients/" + "0" * 64 + "/approve", headers={**API, **ADMIN},
@@ -94,6 +94,24 @@ async def test_a_root_login_gets_the_dashboard(server):
     assert me["uid"] == "rootuser" and me["dev_login"] is False
     overview = await (await client.get("/api/overview", headers=API, scheme="https")).get_json()
     assert overview["clients"] == [] and overview["pending"] == 0
+
+
+async def test_origin_lists_only_come_in_the_orders_that_exist(server):
+    client = server.app.test_client()
+    await login(client, server.app, "rootuser", root=True)
+
+    async def ask(query):
+        return await client.get("/api/origins?" + query, headers=API, scheme="https")
+
+    # With no clients yet every list is empty, but it says what it would have held.
+    for level in ("asns", "prefixes", "ips", "blocks"):
+        for sort in ("reqs", "bytes", "errors", "types"):
+            answer = await (await ask(f"level={level}&sort={sort}&order=asc")).get_json()
+            assert (answer["level"], answer["sort"], answer["order"], answer["rows"]) == (level, sort, "asc", [])
+    assert (await (await ask("")).get_json())["sort"] == "reqs"
+    # Anything else is refused rather than guessed at; none of it ever reaches SQL.
+    for bad in ("level=cities", "sort=dur", "sort=reqs;--", "order=sideways", "range=1y"):
+        assert (await ask(bad)).status_code == 400, bad
 
 
 async def test_pages_forbid_talking_to_any_other_host(server):

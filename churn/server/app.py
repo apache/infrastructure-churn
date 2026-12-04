@@ -396,12 +396,41 @@ class Server:
                 self._resolve_client(client_id)
                 paths = [server.pool.db_path(client_id)]
             if not paths:
-                return quart.jsonify(queries.finish_tables(queries.raw_tables("", "", range_key, now, top_n),
-                                                           top_n, server.ipdata))
+                return quart.jsonify(queries.finish_tables(queries.raw_tables("", "", range_key, now, top_n), top_n))
             ttl = max(10.0, queries.ttl_for(range_key)) * (3 if client_id == "all" else 1)
             data = await asyncio.to_thread(
                 queries.cache.get, ("tables", client_id, site, range_key), ttl,
-                lambda: queries.tables(paths, site, range_key, now, top_n, server.ipdata))
+                lambda: queries.tables(paths, site, range_key, now, top_n))
+            return quart.jsonify(data)
+
+        @app.route("/api/origins")
+        @root_only
+        async def origins():
+            """One list of where requests come from, in the order the dashboard asks for."""
+            range_key = self._range()
+            args = quart.request.args
+            client_id = args.get("client", "all")
+            site = args.get("site", "")[:120]
+            level = args.get("level", "ips")
+            sort = args.get("sort", "reqs")
+            order = args.get("order", "desc")
+            if level not in queries.ORIGIN_LEVELS:
+                quart.abort(400, "unknown level")
+            if sort not in queries.ORIGIN_SORTS or order not in ("asc", "desc"):
+                quart.abort(400, "unknown sort order")
+            top_n = int(cfg.tables.top_n)
+            now = time.time()
+            if client_id == "all":
+                paths = [row[2] for row in self._client_rows()]
+                site = ""
+            else:
+                self._resolve_client(client_id)
+                paths = [server.pool.db_path(client_id)]
+            ttl = max(10.0, queries.ttl_for(range_key)) * (3 if client_id == "all" else 1)
+            data = await asyncio.to_thread(
+                queries.cache.get, ("origins", client_id, site, range_key, level, sort, order), ttl,
+                lambda: queries.origins(paths, site, range_key, now, level, sort, order == "desc", top_n,
+                                        server.ipdata))
             return quart.jsonify(data)
 
         @app.route("/api/sites")

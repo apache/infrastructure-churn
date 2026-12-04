@@ -23,6 +23,7 @@ from .. import wire
 from . import sketch as sk
 from . import store as st
 from . import useragents as ua
+from .asn import address_block
 
 # range key -> (seconds covered, tier of the points used, resolution of the top lists)
 RANGES = {
@@ -58,6 +59,7 @@ def connect(path: str) -> sqlite3.Connection | None:
         return None
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10, check_same_thread=False)
     conn.create_aggregate("bit_or", 1, _BitOr)
+    conn.create_function("addr_block", 1, address_block, deterministic=True)
     return conn
 
 
@@ -313,10 +315,6 @@ def fleet_series(clients: list[tuple[str, str, str]], range_key: str, now: float
 # Top lists
 # ----------------------------------------------------------------------------------
 
-_ORIGIN_SUMS = ("SUM(reqs) reqs, SUM(bytes) bytes, SUM(dur) dur, SUM(e4) e4, SUM(e5) e5, SUM(browser) browser, "
-                "SUM(bot) bot, SUM(tool) tool, SUM(fake) fake, SUM(other) other")
-_ORIGIN_FIELDS = ("reqs", "bytes", "dur", "e4", "e5", "browser", "bot", "tool", "fake", "other")
-
 
 def _rows(conn, sql: str, args: tuple) -> list[dict]:
     cursor = conn.execute(sql, args)
@@ -324,50 +322,37 @@ def _rows(conn, sql: str, args: tuple) -> list[dict]:
     return [dict(zip(names, row)) for row in cursor]
 
 
-def raw_tables(path: str, site: str, range_key: str, now: float, limit: int) -> dict:
-    """The top lists for one client, as plain rows that can be added to another client's."""
+def _scope(site: str, range_key: str, now: float) -> tuple[int, str, tuple]:
+    """Which stored buckets a range covers: (start, WHERE clause, its arguments)."""
     seconds, _tier, res = RANGES[range_key]
     size = st.FINE if res == st.RES_FINE else st.DAY
     since = int(now - seconds) // size * size
     if res == st.RES_DAY:
         since += size          # "7 days" is today and the six days before it
-    empty: dict[str, Any] = {
-        "since": since, "ips": [], "ips_bytes": [], "ips_fake": [], "prefixes": [], "asns": [],
-        "agents": [], "ua_strings": [], "ua_fake": [], "reasons": [], "verdicts": [],
-        "uris": [], "uris_slow": [], "hosts": [], "countries": [],
-    }
-    conn = connect(path)
-    if conn is None:
-        return empty
     where = "res=? AND bucket>=?"
     args: tuple = (res, since)
     if site:
         where += " AND site=?"
         args += (site,)
+    return since, where, args
+
+
+def raw_tables(path: str, site: str, range_key: str, now: float, limit: int) -> dict:
+    """The top lists for one client, as plain rows that can be added to another client's.
+
+    Where requests come from is not in here: those lists can be sorted in several
+    ways and are asked for one at a time, see origins() further down.
+    """
+    since, where, args = _scope(site, range_key, now)
+    empty: dict[str, Any] = {
+        "since": since, "agents": [], "ua_strings": [], "ua_fake": [], "reasons": [], "verdicts": [],
+        "uris": [], "uris_slow": [], "hosts": [], "countries": [],
+    }
+    conn = connect(path)
+    if conn is None:
+        return empty
     try:
         out = dict(empty)
-        ip_sql = (f"SELECT ip, MAX(asn) asn, MAX(prefix) prefix, {_ORIGIN_SUMS}, bit_or(uas) uas "
-                  f"FROM ip_stats WHERE {where} GROUP BY ip ")
-        out["ips"] = _rows(conn, ip_sql + "ORDER BY reqs DESC LIMIT ?", args + (limit,))
-        out["ips_bytes"] = _rows(conn, ip_sql + "ORDER BY bytes DESC LIMIT ?", args + (limit,))
-        out["ips_fake"] = _rows(conn, ip_sql + "HAVING SUM(fake)>0 ORDER BY SUM(fake) DESC LIMIT ?", args + (limit,))
-        out["prefixes"] = _rows(conn, f"SELECT prefix, MAX(asn) asn, {_ORIGIN_SUMS}, MAX(ips) ips "
-                                      f"FROM net_stats WHERE {where} GROUP BY prefix ORDER BY reqs DESC LIMIT ?",
-                                args + (limit,))
-        out["asns"] = _rows(conn, f"SELECT asn, {_ORIGIN_SUMS}, COUNT(DISTINCT prefix) prefixes, SUM(ips) ips "
-                                  f"FROM (SELECT asn, prefix, {_ORIGIN_SUMS}, MAX(ips) ips FROM net_stats "
-                                  f"WHERE {where} GROUP BY asn, prefix) GROUP BY asn ORDER BY reqs DESC LIMIT ?",
-                            args + (limit,))
-        # How many addresses each listed prefix had. The stored figure is only filled
-        # in when a bucket closes, so count the live rows too and take the larger.
-        prefixes = [row["prefix"] for row in out["prefixes"]]
-        if prefixes:
-            marks = ",".join("?" * len(prefixes))
-            counted = dict(conn.execute(
-                f"SELECT prefix, COUNT(DISTINCT ip) FROM ip_stats WHERE {where} AND prefix IN ({marks}) "
-                "GROUP BY prefix", args + tuple(prefixes)).fetchall())
-            for row in out["prefixes"]:
-                row["ips"] = max(row["ips"] or 0, counted.get(row["prefix"], 0))
         out["agents"] = _rows(conn, f"SELECT agent, MAX(family) family, verdict, SUM(reqs) reqs, SUM(bytes) bytes "
                                     f"FROM ua_stats WHERE {where} GROUP BY agent, verdict ORDER BY reqs DESC LIMIT ?",
                               args + (limit,))
@@ -389,20 +374,18 @@ def raw_tables(path: str, site: str, range_key: str, now: float, limit: int) -> 
         out["countries"] = _rows(conn, dim_sql + "ORDER BY reqs DESC LIMIT ?", args + ("cc", limit))
         # Host headers are recorded for the machine as a whole, not per site.
         out["hosts"] = _rows(conn, "SELECT key, SUM(reqs) reqs FROM dim_stats WHERE res=? AND bucket>=? "
-                                   "AND dim='host' GROUP BY key ORDER BY reqs DESC LIMIT ?", (res, since, limit))
+                                   "AND dim='host' GROUP BY key ORDER BY reqs DESC LIMIT ?", args[:2] + (limit,))
         return out
     finally:
         conn.close()
 
 
 _MERGE_KEYS = {
-    "ips": ("ip",), "ips_bytes": ("ip",), "ips_fake": ("ip",), "prefixes": ("prefix",), "asns": ("asn",),
     "agents": ("agent", "verdict"), "ua_strings": ("ua", "verdict", "reason"),
     "ua_fake": ("ua", "verdict", "reason"), "reasons": ("reason",), "verdicts": ("verdict",),
     "uris": ("key",), "uris_slow": ("key",), "hosts": ("key",), "countries": ("key",),
 }
-_KEEP_FIRST = {"asn", "prefix", "family", "agent", "ip", "ua", "key", "verdict", "reason"}
-_SORT = {"ips_bytes": "bytes", "ips_fake": "fake"}
+_KEEP_FIRST = {"family", "agent", "ua", "key", "verdict", "reason"}
 
 
 def merge_tables(parts: list[dict]) -> dict:
@@ -420,43 +403,19 @@ def merge_tables(parts: list[dict]) -> dict:
                 for field, value in row.items():
                     if field in _KEEP_FIRST or value is None:
                         continue
-                    if field == "uas":
-                        have[field] = (have.get(field) or 0) | value
-                    else:
-                        have[field] = (have.get(field) or 0) + value
+                    have[field] = (have.get(field) or 0) + value
         rows = list(combined.values())
         if name == "uris_slow":
             rows.sort(key=lambda r: r["dur"] / max(1, r["reqs"]), reverse=True)
         else:
-            rows.sort(key=lambda r: r.get(_SORT.get(name, "reqs")) or 0, reverse=True)
+            rows.sort(key=lambda r: r.get("reqs") or 0, reverse=True)
         merged[name] = rows
     return merged
 
 
-def finish_tables(raw: dict, top_n: int, ipdata) -> dict:
+def finish_tables(raw: dict, top_n: int) -> dict:
     """Trims the lists to size and adds the names and labels people want to read."""
     out: dict = {"since": raw["since"]}
-
-    def origin(row: dict) -> dict:
-        reqs = max(1, row["reqs"])
-        row["avg_ms"] = round(row.pop("dur", 0) / reqs / 1000.0, 2)
-        asn = row.get("asn")
-        if asn is not None:
-            row["as_name"] = ipdata.as_name(asn)
-        return row
-
-    for name in ("ips", "ips_bytes", "ips_fake"):
-        rows = []
-        for row in raw[name][:top_n]:
-            row = origin(dict(row))
-            estimate, saturated = ua.distinct_estimate(row.pop("uas", 0) or 0)
-            row["agents"] = estimate
-            row["agents_capped"] = saturated
-            row["known"] = ipdata.known_host(row["ip"])
-            rows.append(row)
-        out[name] = rows
-    out["prefixes"] = [origin(dict(row)) for row in raw["prefixes"][:top_n]]
-    out["asns"] = [origin(dict(row)) for row in raw["asns"][:top_n]]
     out["agents"] = [dict(row, verdict=VERDICT_KEYS[row["verdict"]]) for row in raw["agents"][:top_n]]
     for name in ("ua_strings", "ua_fake"):
         rows = []
@@ -480,16 +439,225 @@ def finish_tables(raw: dict, top_n: int, ipdata) -> dict:
     return out
 
 
-def tables(paths: list[str], site: str, range_key: str, now: float, top_n: int, ipdata) -> dict:
+def tables(paths: list[str], site: str, range_key: str, now: float, top_n: int) -> dict:
     """Top lists for one client, or for several added together."""
     if len(paths) == 1:
         raw = raw_tables(paths[0], site, range_key, now, top_n)
     else:
-        # Ask each machine for a longer list than is shown, so that an origin that is
+        # Ask each machine for a longer list than is shown, so that something that is
         # middling everywhere but large in total still makes the combined list.
         parts = list(_pool.map(lambda p: raw_tables(p, site, range_key, now, top_n * 8), paths))
         raw = merge_tables(parts) if parts else raw_tables("", site, range_key, now, top_n)
-    return finish_tables(raw, top_n, ipdata)
+    return finish_tables(raw, top_n)
+
+
+# ----------------------------------------------------------------------------------
+# Where requests come from
+# ----------------------------------------------------------------------------------
+#
+# Four lists: networks (autonomous systems), announced prefixes, single addresses,
+# and addresses grouped into small blocks. Each can be put in order by requests,
+# by bytes, by the share of error responses, or by who is behind the requests.
+
+ORIGIN_LEVELS = ("asns", "prefixes", "ips", "blocks")
+ORIGIN_SORTS = ("reqs", "bytes", "errors", "types")
+
+# What one request is worth when origins are ranked by client type. An origin's score
+# is the average over its requests, so it runs from +1.0 (nothing but real browsers)
+# down to -1.0 (nothing but faked user agents). "Other" is the handful of requests
+# with no usable user agent; like tools, they count neither for nor against.
+TYPE_WEIGHTS = {"browser": 1.0, "tool": 0.0, "bot": -0.5, "fake": -1.0, "other": 0.0}
+
+# The two orders that are ratios (errors, client types) say little about an origin
+# that sent three requests: one 404 and it tops the list at 100 %. Origins with fewer
+# requests than this are left out of those two orders.
+RATIO_FLOOR = 10
+RATIO_SORTS = ("errors", "types")
+
+_ORIGIN_FIELDS = ("reqs", "bytes", "dur", "e4", "e5", "browser", "bot", "tool", "fake", "other")
+_ORIGIN_SUMS = ", ".join(f"SUM({name}) {name}" for name in _ORIGIN_FIELDS)
+_ORIGIN_KEY = {"asns": "asn", "prefixes": "prefix", "ips": "ip", "blocks": "block"}
+_ORIGIN_BASE = {
+    "asns": "SELECT asn, {sums}, COUNT(DISTINCT prefix) prefixes, SUM(ips) ips FROM ("
+            "SELECT asn, prefix, {sums}, MAX(ips) ips FROM net_stats WHERE {where} GROUP BY asn, prefix) "
+            "GROUP BY asn",
+    "prefixes": "SELECT prefix, MAX(asn) asn, {sums}, MAX(ips) ips FROM net_stats WHERE {where} GROUP BY prefix",
+    "ips": "SELECT ip, MAX(asn) asn, MAX(prefix) prefix, {sums}, bit_or(uas) uas "
+           "FROM ip_stats WHERE {where} GROUP BY ip",
+    "blocks": "SELECT addr_block(ip) block, MAX(asn) asn, {sums}, bit_or(uas) uas, COUNT(DISTINCT ip) ips "
+              "FROM ip_stats WHERE {where} GROUP BY addr_block(ip)",
+}
+_SCORE_SQL = "(" + " + ".join(f"{name}*{weight}" for name, weight in TYPE_WEIGHTS.items() if weight) + ")/MAX(1, reqs)"
+_ORDER_SQL = {"reqs": "reqs", "bytes": "bytes", "errors": "(e4 + e5)*1.0/MAX(1, reqs)", "types": _SCORE_SQL}
+# What a list is counted in, for the lists where the fleet view has to count members
+# across machines: the prefixes of a network, the addresses of a block.
+_MEMBERS_SQL = {
+    "asns": "SELECT DISTINCT asn, prefix FROM net_stats WHERE {where} AND asn IN ({marks})",
+    "blocks": "SELECT DISTINCT addr_block(ip), ip FROM ip_stats WHERE {where} AND addr_block(ip) IN ({marks})",
+}
+_MEMBER_COUNT = {"asns": "prefixes", "blocks": "ips"}
+
+
+def type_score(row: dict) -> float:
+    """Where an origin sits between all browsers (+1.0) and all faked agents (-1.0)."""
+    return sum(weight * (row.get(name) or 0) for name, weight in TYPE_WEIGHTS.items()) / max(1, row["reqs"])
+
+
+def _sort_value(row: dict, sort: str) -> float:
+    if sort == "errors":
+        return (row["e4"] + row["e5"]) / max(1, row["reqs"])
+    if sort == "types":
+        return type_score(row)
+    return row[sort]
+
+
+def _rank(rows: list[dict], key: str, sort: str, descending: bool) -> list[dict]:
+    """The same order the SQL below gives: by the chosen figure, then busiest first."""
+    sign = -1 if descending else 1
+    return sorted(rows, key=lambda row: (sign * _sort_value(row, sort), -row["reqs"], row[key]))
+
+
+def _origin_query(conn, where: str, args: tuple, level: str, sort: str, descending: bool, limit: int,
+                  floor: int, keys: list | None = None) -> list[dict]:
+    key = _ORIGIN_KEY[level]
+    sql = f"SELECT * FROM ({_ORIGIN_BASE[level].format(sums=_ORIGIN_SUMS, where=where)}) WHERE reqs>=?"
+    params = args + (floor,)
+    if keys is not None:
+        sql += f" AND {key} IN ({','.join('?' * len(keys))})"
+        params += tuple(keys)
+    sql += f" ORDER BY {_ORDER_SQL[sort]} {'DESC' if descending else 'ASC'}, reqs DESC, {key} LIMIT ?"
+    rows = _rows(conn, sql, params + (limit,))
+    if level == "prefixes" and rows:
+        # How many addresses each listed prefix had. The stored figure is only filled
+        # in when a bucket closes, so count the live rows too and take the larger.
+        marks = ",".join("?" * len(rows))
+        counted = dict(conn.execute(
+            f"SELECT prefix, COUNT(DISTINCT ip) FROM ip_stats WHERE {where} AND prefix IN ({marks}) "
+            "GROUP BY prefix", args + tuple(row["prefix"] for row in rows)).fetchall())
+        for row in rows:
+            row["ips"] = max(row["ips"] or 0, counted.get(row["prefix"], 0))
+    return rows
+
+
+def _origin_total(conn, site: str, since: int) -> tuple[int, int]:
+    """All requests and bytes in the period, to work out what share an origin had.
+
+    The origin lists cannot answer this themselves: only the busiest origins of each
+    bucket are kept. The 10-minute points count everything, they start on the same
+    boundaries as the origin buckets, and they are kept just as long.
+    """
+    reqs, nbytes = conn.execute(
+        "SELECT SUM(json_extract(data, '$.r')), SUM(json_extract(data, '$.b')) FROM points "
+        "WHERE tier=? AND site=? AND ts>=?", (st.TIER_TEN, site, since)).fetchone()
+    return int(reqs or 0), int(nbytes or 0)
+
+
+def _origin_part(path: str, site: str, range_key: str, now: float, level: str, sort: str, descending: bool,
+                 limit: int, floor: int) -> tuple[list[dict], int, int]:
+    """One machine's list, already in order, and the machine's totals for the period."""
+    since, where, args = _scope(site, range_key, now)
+    conn = connect(path)
+    if conn is None:
+        return [], 0, 0
+    try:
+        rows = _origin_query(conn, where, args, level, sort, descending, limit, floor)
+        return (rows, *_origin_total(conn, site, since))
+    finally:
+        conn.close()
+
+
+def _origin_exact(path: str, site: str, range_key: str, now: float, level: str,
+                  keys: list) -> tuple[list[dict], dict]:
+    """What one machine has on exactly these origins, however small they are there."""
+    _since, where, args = _scope(site, range_key, now)
+    conn = connect(path)
+    if conn is None:
+        return [], {}
+    try:
+        rows = _origin_query(conn, where, args, level, "reqs", True, len(keys), 1, keys)
+        members: dict = {}
+        if level in _MEMBERS_SQL:
+            sql = _MEMBERS_SQL[level].format(where=where, marks=",".join("?" * len(keys)))
+            for owner, member in conn.execute(sql, args + tuple(keys)):
+                members.setdefault(owner, set()).add(member)
+        return rows, members
+    finally:
+        conn.close()
+
+
+def _add_origins(parts, key: str) -> dict:
+    """Adds the same origin's rows from several machines together."""
+    merged: dict = {}
+    for rows in parts:
+        for row in rows:
+            have = merged.get(row[key])
+            if have is None:
+                merged[row[key]] = dict(row)
+                continue
+            for name in _ORIGIN_FIELDS:
+                have[name] += row[name]
+            if "uas" in row:
+                have["uas"] = (have["uas"] or 0) | (row["uas"] or 0)
+            for name in ("ips", "prefixes"):
+                # The same addresses turn up on several machines, so adding these
+                # counts up would overstate them. The largest is at least true.
+                if name in row:
+                    have[name] = max(have[name] or 0, row[name] or 0)
+    return merged
+
+
+def origins(paths: list[str], site: str, range_key: str, now: float, level: str, sort: str,
+            descending: bool, top_n: int, ipdata) -> dict:
+    """One origin list, in the order asked for, for one client or several added together."""
+    key = _ORIGIN_KEY[level]
+    floor = RATIO_FLOOR if sort in RATIO_SORTS else 1
+    since, _where, _args = _scope(site, range_key, now)
+    total_reqs = total_bytes = 0
+    rows: list[dict] = []
+    if len(paths) == 1:
+        rows, total_reqs, total_bytes = _origin_part(paths[0], site, range_key, now, level, sort, descending,
+                                                     top_n, floor)
+    elif paths:
+        # Across the fleet this takes two rounds. First every machine names its own
+        # front-runners in the order asked for, a longer list than is shown so that an
+        # origin that is middling everywhere but large in total can still make it.
+        # Then every machine is asked what it has on the best of those, including the
+        # machines where the origin was too small to be named. Without the second
+        # round a ratio such as the error share would be worked out from only the
+        # machines where the origin happened to stand out.
+        firsts = list(_pool.map(lambda p: _origin_part(p, site, range_key, now, level, sort, descending,
+                                                       top_n * 8, floor), paths))
+        total_reqs = sum(part[1] for part in firsts)
+        total_bytes = sum(part[2] for part in firsts)
+        named = _rank(list(_add_origins((part[0] for part in firsts), key).values()), key, sort, descending)
+        keys = [row[key] for row in named[:top_n * 4]]
+        if keys:
+            seconds = list(_pool.map(lambda p: _origin_exact(p, site, range_key, now, level, keys), paths))
+            merged = _add_origins((part[0] for part in seconds), key)
+            if level in _MEMBER_COUNT:
+                members: dict = {}
+                for _exact_rows, found in seconds:
+                    for owner, group in found.items():
+                        members.setdefault(owner, set()).update(group)
+                for owner, group in members.items():
+                    if owner in merged:
+                        merged[owner][_MEMBER_COUNT[level]] = len(group)
+            rows = _rank([row for row in merged.values() if row["reqs"] >= floor], key, sort, descending)[:top_n]
+
+    for row in rows:
+        row["score"] = round(type_score(row), 3)
+        row["avg_ms"] = round(row.pop("dur", 0) / max(1, row["reqs"]) / 1000.0, 2)
+        row["as_name"] = ipdata.as_name(row["asn"])
+        if "uas" in row:
+            row["agents"], row["agents_capped"] = ua.distinct_estimate(row.pop("uas") or 0)
+        if level == "ips":
+            row["known"] = ipdata.known_host(row["ip"])
+    return {
+        "level": level, "sort": sort, "order": "desc" if descending else "asc", "since": since,
+        "min_requests": floor if floor > 1 else 0,
+        "total": {"reqs": total_reqs, "bytes": total_bytes},
+        "rows": rows,
+    }
 
 
 # ----------------------------------------------------------------------------------
