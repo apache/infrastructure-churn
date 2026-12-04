@@ -78,3 +78,16 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 - `systemd/churn.service` runs the launcher as root from `/opt/churn`.
 - `churn.example.yaml` and `server.example.yaml` list every setting with its default
   and an explanation.
+
+### Tests and tools
+
+- `tools/genlog.py` writes realistic access logs for trying Churn out, including a
+  flooding address and a group of clients with faked user agents.
+- A pytest suite (68 tests) covering signing, log following, tallying, the path from
+  a log line to a dashboard query, detection, the registry, the client's restart
+  behaviour and the web layer's access rules. It uses no network.
+- Fixed while writing the tests: a complete log line longer than `max_line_bytes`
+  was still delivered; a clean client shutdown saved empty read positions, so the
+  next start skipped whatever was logged in between; a backfill could read the wrong
+  file if a rotation happened before it started; and two top lists (slowest paths,
+  addresses with faked agents) were filtered on the wrong column.

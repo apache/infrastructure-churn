@@ -1,0 +1,118 @@
+"""Turning log lines into tallies and packets on the client."""
+
+import time
+
+from churn.client import tally
+from tests.conftest import CHROME, CHROME_HINTS, log_line
+
+
+def test_line_is_parsed_with_and_without_the_marker():
+    now = time.time()
+    with_marker = tally.parse_line(log_line(now))
+    without = tally.parse_line(log_line(now, marker=False))
+    assert with_marker == without
+    assert with_marker["client_ip"] == "192.0.2.10"
+    assert tally.parse_line(b"this is not json") is None
+    assert tally.parse_line(b"<%JSON:apache_access%> {broken") is None
+
+
+def test_time_formats():
+    assert tally.parse_time("2026-12-04T09:52:46+0000") == 1796377966
+    assert tally.parse_time("2026-12-04T10:52:46+0100") == 1796377966
+    assert tally.parse_time("yesterday") is None
+
+
+def test_fresh_entries_go_live_and_old_ones_are_filed_by_minute(client_cfg):
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [
+        log_line(now - 1),
+        log_line(now - 2, status=503),
+        log_line(now - 3600, ip="198.51.100.7"),
+        log_line(now - 3601, ip="198.51.100.7"),
+        b"garbage",
+    ])
+    assert agg.bad_lines == 1
+
+    live = agg.take_live(int(now) // 5 * 5)
+    packet = live.to_packet("web1", client_cfg.limits)
+    assert packet["kind"] == "live" and packet["span"] == 5
+    site = packet["sites"]["www.example.org"]
+    assert site["r"] == 2 and site["b"] == 2000
+    assert site["st"] == {"200": 1, "503": 1}
+
+    late = agg.take_late(everything=True)
+    assert sum(t.sites["www.example.org"].requests for t in late) == 2
+    for t in late:
+        assert t.kind == "late" and t.span == 60 and t.start % 60 == 0
+
+
+def test_backfill_files_everything_by_its_own_time(client_cfg):
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [log_line(now - 1), log_line(now - 2)], force_late=True)
+    assert agg.take_live(0).is_empty()
+    assert sum(t.sites["www.example.org"].requests for t in agg.take_late(everything=True)) == 2
+
+
+def test_packet_lists_origins_by_site_address_and_agent(client_cfg):
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [
+        log_line(now, ip="192.0.2.10", agent="curl/8.5.0", size=100, duration=1000),
+        log_line(now, ip="192.0.2.10", agent="curl/8.5.0", size=200, duration=3000, status=404),
+        log_line(now, ip="192.0.2.10", agent=CHROME),
+        log_line(now, ip="192.0.2.11", agent="curl/8.5.0", site="other.example.org"),
+    ])
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    assert sorted(packet["site_names"]) == ["other.example.org", "www.example.org"]
+    assert len(packet["agents"]) == 2
+    assert len(packet["origins"]) == 3
+
+    names, agents = packet["site_names"], packet["agents"]
+    rows = {(names[s], ip, agents[a][0]): rest for s, ip, a, _flags, *rest in packet["origins"]}
+    reqs, size, duration, e4, e5 = rows[("www.example.org", "192.0.2.10", "curl/8.5.0")]
+    assert (reqs, size, duration, e4, e5) == (2, 300, 4000, 1, 0)
+    # The Host header is reported for the machine as a whole.
+    assert packet["hosts"] == {"www.example.org": 3, "other.example.org": 1}
+
+
+def test_site_is_the_servername_not_the_host_header(client_cfg):
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [log_line(now, site="real.example.org", vhost="whatever-the-visitor-sent.example")])
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    assert packet["site_names"] == ["real.example.org"]
+    assert packet["hosts"] == {"whatever-the-visitor-sent.example": 1}
+
+
+def test_ignored_uris_are_left_out(client_cfg):
+    client_cfg.logs.ignore_uris = ["/server-status"]
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [log_line(now, uri="/server-status?auto"), log_line(now, uri="/")])
+    assert agg.ignored == 1
+    assert agg.take_live(0).sites["www.example.org"].requests == 1
+
+
+def test_origin_list_is_capped_but_totals_stay_exact(client_cfg):
+    client_cfg.limits.max_origins_per_packet = 10
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [log_line(now, ip=f"203.0.113.{i}") for i in range(50)])
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    assert len(packet["origins"]) == 10
+    assert packet["sites"]["www.example.org"]["r"] == 50
+    assert packet["stats"]["dropped_origins"] == 40
+
+
+def test_hyphenated_client_hint_fields_are_understood(client_cfg):
+    now = time.time()
+    hints = CHROME_HINTS
+    line = log_line(now, agent=CHROME, **{"sec-ch-ua": hints})
+    # Drop the underscore spelling so only the hyphenated one is present.
+    line = line.replace(b'"sec_ch_ua": "-", ', b"")
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [line])
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    assert packet["agents"][0][1] == hints
