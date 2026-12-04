@@ -98,3 +98,4 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   client, the server, the path a request takes and the registration handshake.
 - `RUNBOOK.md` has the procedures: installing the server and clients, approving,
   upgrading, backups, moving machines, and what to do for each kind of problem.
+- The decision record notes that no ADRs were written for its candidates for now.
