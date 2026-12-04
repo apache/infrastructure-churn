@@ -1,0 +1,52 @@
+# Churn: one unit for every machine.
+#
+# bin/churn-launch looks at the host name. If it contains "churn-server" the server
+# (collector and dashboard) is started, otherwise the client. Put CHURN_ROLE=server or
+# CHURN_ROLE=client in /etc/default/churn to overrule the host name.
+#
+# Install:
+#   cp /opt/churn/systemd/churn.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now churn
+
+[Unit]
+Description=Churn web and system statistics (server on churn-server hosts, client elsewhere)
+Documentation=file:///opt/churn/README.md file:///opt/churn/RUNBOOK.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/churn
+EnvironmentFile=-/etc/default/churn
+ExecStart=/opt/churn/bin/churn-launch
+
+# Both programs finish their work on SIGTERM: the client writes its read positions
+# and spools what it could not send, the server flushes its tallies to disk.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=always
+RestartSec=5
+
+# The very first start has to build the Python environment, which takes a minute.
+TimeoutStartSec=600
+
+# Python should not buffer its log lines; journald adds the timestamps.
+Environment=PYTHONUNBUFFERED=1
+
+# Churn runs as root so the client can read Apache's logs and every process's
+# counters. These settings take away what it has no use for.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

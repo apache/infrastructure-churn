@@ -70,3 +70,11 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   forbids requests to any other host.
 - Dashboard files are sent with `Cache-Control: no-cache`, so browsers pick up a new
   version on the next reload after an upgrade.
+
+### Running it
+
+- `bin/churn-launch` starts the server on a machine whose host name contains
+  `churn-server` and the client everywhere else; `CHURN_ROLE` overrules the name.
+- `systemd/churn.service` runs the launcher as root from `/opt/churn`.
+- `churn.example.yaml` and `server.example.yaml` list every setting with its default
+  and an explanation.

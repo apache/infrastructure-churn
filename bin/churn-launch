@@ -1,0 +1,66 @@
+#!/bin/sh
+# Starts the right half of Churn for the machine it is run on.
+#
+# A machine whose host name contains "churn-server" runs the server (collector and
+# dashboard). Every other machine runs the client. That way the same checkout, the
+# same systemd unit and the same deployment recipe can go onto every host.
+#
+# To overrule the host name, set CHURN_ROLE to "server" or "client", for instance in
+# /etc/default/churn, which the systemd unit reads when it exists.
+#
+# Other settings, all optional:
+#   CHURN_HOME    where the checkout lives           (default: the directory above this script)
+#   CHURN_CONFIG  the YAML file to read              (default: $CHURN_HOME/server.yaml or churn.yaml)
+#   UV            the uv binary to use               (default: looked up, see below)
+
+set -eu
+
+CHURN_HOME="${CHURN_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
+
+role="${CHURN_ROLE:-}"
+if [ -z "$role" ]; then
+    # Look at both the short and the full name; either may carry the marker.
+    names="$(hostname 2>/dev/null || true) $(hostname -f 2>/dev/null || true)"
+    case "$names" in
+        *churn-server*) role=server ;;
+        *)              role=client ;;
+    esac
+fi
+
+# systemd starts services with a short PATH that usually leaves out the places
+# where uv's installer puts it, so look there as well.
+uv="${UV:-}"
+if [ -z "$uv" ]; then
+    for candidate in "$(command -v uv 2>/dev/null || true)" \
+                     /usr/local/bin/uv /usr/bin/uv /root/.local/bin/uv /root/.cargo/bin/uv /snap/bin/uv; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            uv="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$uv" ]; then
+    echo "churn-launch: cannot find uv. Install it (https://docs.astral.sh/uv/) or set UV=/path/to/uv." >&2
+    exit 127
+fi
+
+cd "$CHURN_HOME"
+
+# --frozen: install exactly what uv.lock says and never rewrite the lock file.
+# --no-dev: the test tools are not needed to run the service.
+case "$role" in
+    server)
+        config="${CHURN_CONFIG:-$CHURN_HOME/server.yaml}"
+        echo "churn-launch: host name says server; starting churn-server with $config"
+        exec "$uv" run --frozen --no-dev --extra server churn-server --config "$config"
+        ;;
+    client)
+        config="${CHURN_CONFIG:-$CHURN_HOME/churn.yaml}"
+        echo "churn-launch: starting churn-client with $config"
+        exec "$uv" run --frozen --no-dev churn-client --config "$config"
+        ;;
+    *)
+        echo "churn-launch: CHURN_ROLE must be 'server' or 'client', not '$role'" >&2
+        exit 2
+        ;;
+esac
