@@ -148,7 +148,7 @@ class IngestPool:
         os.makedirs(self.directory, exist_ok=True)
         self.workers = max(1, int(cfg.ingest.workers))
         per_worker = max(100, int(cfg.ingest.queue_size) // self.workers)
-        self.queues = [queue.Queue(maxsize=per_worker) for _ in range(self.workers)]
+        self.queues: list[queue.Queue] = [queue.Queue(maxsize=per_worker) for _ in range(self.workers)]
         self.stores: list[dict[str, st.ClientStore]] = [{} for _ in range(self.workers)]
         self.threads: list[threading.Thread] = []
         self.max_unpacked = int(cfg.ingest.max_unpacked_mb) << 20

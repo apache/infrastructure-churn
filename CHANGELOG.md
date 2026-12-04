@@ -99,3 +99,10 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 - `RUNBOOK.md` has the procedures: installing the server and clients, approving,
   upgrading, backups, moving machines, and what to do for each kind of problem.
 - The decision record notes that no ADRs were written for its candidates for now.
+
+### Type checks and continuous integration
+
+- mypy is part of the development tools and is configured in `pyproject.toml`. The
+  23 complaints it had about the existing code are fixed, by adding the missing
+  annotations and, in a few places, by making the code say what it means more
+  plainly; nothing changes in behaviour.

@@ -17,6 +17,7 @@ import os
 import sqlite3
 import threading
 import time
+from typing import Any
 
 from .. import wire
 from . import sketch as sk
@@ -330,9 +331,11 @@ def raw_tables(path: str, site: str, range_key: str, now: float, limit: int) -> 
     since = int(now - seconds) // size * size
     if res == st.RES_DAY:
         since += size          # "7 days" is today and the six days before it
-    empty = {"since": since, "ips": [], "ips_bytes": [], "ips_fake": [], "prefixes": [], "asns": [],
-             "agents": [], "ua_strings": [], "ua_fake": [], "reasons": [], "verdicts": [],
-             "uris": [], "uris_slow": [], "hosts": [], "countries": []}
+    empty: dict[str, Any] = {
+        "since": since, "ips": [], "ips_bytes": [], "ips_fake": [], "prefixes": [], "asns": [],
+        "agents": [], "ua_strings": [], "ua_fake": [], "reasons": [], "verdicts": [],
+        "uris": [], "uris_slow": [], "hosts": [], "countries": [],
+    }
     conn = connect(path)
     if conn is None:
         return empty

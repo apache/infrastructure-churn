@@ -16,6 +16,7 @@ import datetime as dt
 import json
 import threading
 import time
+from typing import Any
 
 from .. import __version__, wire
 
@@ -219,12 +220,12 @@ class Tally:
     def to_packet(self, name: str, limits, system: dict | None = None, extra: dict | None = None) -> dict:
         site_names = list(self.sites)
         index = {site: i for i, site in enumerate(site_names)}
-        agents = [None] * len(self.agents)
+        agents: list[list | None] = [None] * len(self.agents)
         for key, i in self.agents.items():
             agents[i] = list(key)
         uris = sorted(self.uris.items(), key=lambda item: item[1][0], reverse=True)
         hosts = sorted(self.hosts.items(), key=lambda item: item[1], reverse=True)
-        packet = {
+        packet: dict[str, Any] = {
             "v": wire.PROTOCOL,
             "kind": self.kind,
             "start": self.start,

@@ -27,6 +27,7 @@ import json
 import logging
 import sqlite3
 import time
+from typing import Any
 
 from . import sketch as sk
 from . import useragents as ua
@@ -201,10 +202,12 @@ def system_point(system: dict, span: int) -> dict:
         return value if isinstance(value, (int, float)) and value == value else default
 
     cpu = min(100.0, max(0.0, num("cpu")))
-    load = system.get("load") if isinstance(system.get("load"), list) else []
-    load = [float(v) for v in load[:3] if isinstance(v, (int, float))] + [0.0, 0.0, 0.0]
-    cores = system.get("cores") if isinstance(system.get("cores"), list) else []
-    cores = [min(100.0, max(0.0, float(v))) for v in cores[:1024] if isinstance(v, (int, float))]
+    sent_load = system.get("load")
+    load = [float(v) for v in (sent_load if isinstance(sent_load, list) else [])[:3]
+            if isinstance(v, (int, float))] + [0.0, 0.0, 0.0]
+    sent_cores = system.get("cores")
+    cores = [min(100.0, max(0.0, float(v))) for v in (sent_cores if isinstance(sent_cores, list) else [])[:1024]
+             if isinstance(v, (int, float))]
     mem_used = _n(num("mem_used"))
     return {
         "n": 1,
@@ -380,10 +383,10 @@ class ClientStore:
                 site_hashes.add(hashed)
                 all_hashes.add(hashed)
 
-                key = (bucket, site, ip)
-                tally = self._ip.get(key)
+                ip_key = (bucket, site, ip)
+                tally = self._ip.get(ip_key)
                 if tally is None:
-                    tally = self._ip[key] = [asn, prefix, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    tally = self._ip[ip_key] = [asn, prefix, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                 tally[2] += reqs
                 tally[3] += nbytes
                 tally[4] += dur
@@ -392,10 +395,10 @@ class ClientStore:
                 tally[7 + verdict] += reqs
                 tally[12] |= mask
 
-                key = (bucket, site, prefix)
-                tally = self._net.get(key)
+                net_key = (bucket, site, prefix)
+                tally = self._net.get(net_key)
                 if tally is None:
-                    tally = self._net[key] = [asn, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    tally = self._net[net_key] = [asn, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                 tally[1] += reqs
                 tally[2] += nbytes
                 tally[3] += dur
@@ -403,10 +406,10 @@ class ClientStore:
                 tally[5] += e5
                 tally[6 + verdict] += reqs
 
-            key = (bucket, site, ua_key, verdict, reason)
-            tally = self._ua.get(key)
+            agent_key = (bucket, site, ua_key, verdict, reason)
+            tally = self._ua.get(agent_key)
             if tally is None:
-                tally = self._ua[key] = [family, agent, 0, 0]
+                tally = self._ua[agent_key] = [family, agent, 0, 0]
             tally[2] += reqs
             tally[3] += nbytes
 
@@ -432,7 +435,7 @@ class ClientStore:
                 if not isinstance(stats, dict):
                     continue
                 site = str(site)[:120]
-                delta = {
+                delta: dict[str, Any] = {
                     "r": _n(stats.get("r")), "b": _n(stats.get("b")), "ds": _n(stats.get("ds")),
                     "dm": _n(stats.get("dm")), "pk": _n(stats.get("pk")),
                     "dh": [_n(v) for v in (stats.get("dh") or [])[:40]] if isinstance(stats.get("dh"), list) else [],

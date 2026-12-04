@@ -20,7 +20,7 @@ import fnmatch
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 log = logging.getLogger("churn.client.tailer")
 
@@ -100,6 +100,7 @@ class LogWatcher:
         for directory in self.directories:
             if not os.path.isdir(directory):
                 continue
+            walker: Iterable[tuple[str, list[str], list[str]]]
             if self.recursive:
                 walker = os.walk(directory, followlinks=False)
             else:

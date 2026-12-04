@@ -113,6 +113,8 @@ class Client:
         last_save = time.monotonic()
         poll = float(self.cfg.logs.poll_interval)
         watcher = self.watcher
+        if watcher is None:
+            return
         while not self.stop.is_set():
             started = time.monotonic()
             try:

@@ -252,7 +252,7 @@ class Server:
             if signed is None:
                 return quart.jsonify(status="error", detail="missing or malformed headers"), 400
             client_id, seq, signature = signed
-            body = await quart.request.get_data()
+            body = await quart.request.get_data(cache=False, as_text=False, parse_form_data=False)
             try:
                 info = await asyncio.to_thread(check_registration, client_id, seq, signature, body)
             except Exception as exc:
@@ -274,7 +274,7 @@ class Server:
             if status != reg.APPROVED:
                 # Not approved: the packet is not even read, let alone stored.
                 return quart.jsonify(status=status or "unknown"), 403
-            body = await quart.request.get_data()
+            body = await quart.request.get_data(cache=False, as_text=False, parse_form_data=False)
             if not server.pool.submit(client_id, seq, signature, body):
                 return quart.jsonify(status="busy"), 503
             return quart.jsonify(status=reg.APPROVED), 202

@@ -270,7 +270,7 @@ class UAClassifier:
 
     def __init__(self, today: dt.date | None = None):
         self._cache: dict = {}
-        self._day = None
+        self._day: dt.date | None = None
         self.tick(today)
 
     def tick(self, today: dt.date | None = None):

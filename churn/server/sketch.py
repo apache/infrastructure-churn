@@ -40,7 +40,8 @@ class Sketch:
 
     def __init__(self):
         self.small: set[int] | None = set()
-        self.registers: bytearray | None = None
+        # Empty for as long as `small` is in use; REGISTERS bytes once it is not.
+        self.registers = bytearray()
 
     # -- building ------------------------------------------------------------------
 
