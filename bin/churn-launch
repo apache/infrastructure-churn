@@ -23,6 +23,7 @@ if [ -z "$role" ]; then
     names="$(hostname 2>/dev/null || true) $(hostname -f 2>/dev/null || true)"
     case "$names" in
         *churn-server*) role=server ;;
+        *pipservice-test*) role=server ;;
         *)              role=client ;;
     esac
 fi
