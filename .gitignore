@@ -1,0 +1,20 @@
+# Runtime data, keys and anything a running client or server writes
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+apptoken.txt
+client.key
+/churn.yaml
+/server.yaml
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+
+# Not part of Churn: the Socket Gnome script kept here for reference only
+/sg2.py
