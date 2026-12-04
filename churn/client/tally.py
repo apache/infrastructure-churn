@@ -14,11 +14,17 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import threading
 import time
 from typing import Any
 
 from .. import __version__, wire
+
+log = logging.getLogger("churn.client.tally")
+
+# The site that requests are filed under when their log line names no virtual host.
+NO_SERVERNAME = "(no servername)"
 
 FRESH_SECONDS = 120          # older entries than this are filed by their own timestamp
 LATE_SPAN = 60               # ...in tallies this many seconds wide
@@ -123,7 +129,10 @@ class Tally:
         self.dropped_origins = 0
 
     def add(self, entry: dict, stamp: float, max_origins: int) -> None:
-        site_name = str(entry.get("servername") or entry.get("vhost") or "unknown").lower()[:120]
+        # The site is the virtual host's own name and nothing else. The Host header
+        # ("vhost") is whatever the visitor chose to send, so it must never stand in
+        # for it: every scanner that asks for a made-up host would become a site.
+        site_name = str(entry.get("servername") or NO_SERVERNAME).lower()[:120]
         site = self.sites.get(site_name)
         if site is None:
             site = self.sites[site_name] = SiteTally()
@@ -266,8 +275,9 @@ class Aggregator:
         self.bad_lines = 0
         self.ignored = 0
         self.total_lines = 0
+        self._unnamed_logs: set[str] = set()      # log files already warned about
 
-    def ingest(self, _path: str, lines: list[bytes], force_late: bool = False) -> None:
+    def ingest(self, path: str, lines: list[bytes], force_late: bool = False) -> None:
         now = time.time()
         # force_late is the backfill: file everything by its own timestamp.
         fresh_after = float("inf") if force_late else now - FRESH_SECONDS
@@ -289,6 +299,11 @@ class Aggregator:
                         self.ignored += 1
                         continue
                 self.total_lines += 1
+                if not entry.get("servername") and path not in self._unnamed_logs:
+                    self._unnamed_logs.add(path)
+                    log.warning('%s has lines without a "servername" field. Their requests are filed under the '
+                                'site "%s"; add %%v to the log format to file them under their virtual host.',
+                                path, NO_SERVERNAME)
                 if stamp >= fresh_after:
                     self.live.add(entry, stamp, self.max_origins)
                 else:

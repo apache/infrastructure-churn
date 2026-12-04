@@ -92,6 +92,27 @@ def test_site_is_the_servername_not_the_host_header(client_cfg):
     assert packet["hosts"] == {"whatever-the-visitor-sent.example": 1}
 
 
+def test_a_line_without_a_servername_does_not_turn_its_host_header_into_a_site(client_cfg, caplog):
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    # Three visitors asking for hosts of their own invention, in a log whose lines
+    # carry no virtual host name (missing, empty, or null).
+    lines = [log_line(now, vhost="scanner-one.invalid", servername=""),
+             log_line(now, vhost="scanner-two.invalid", servername=None),
+             log_line(now, vhost="198.51.100.7:8080", servername="")]
+    with caplog.at_level("WARNING", logger="churn.client.tally"):
+        agg.ingest("/var/log/apache2/other_access.log", lines)
+        agg.ingest("/var/log/apache2/other_access.log", lines)
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    assert packet["site_names"] == [tally.NO_SERVERNAME]
+    assert packet["sites"][tally.NO_SERVERNAME]["r"] == 6
+    # What they asked for is still on record, in the Host header list where it belongs.
+    assert set(packet["hosts"]) == {"scanner-one.invalid", "scanner-two.invalid", "198.51.100.7:8080"}
+    # The operator is told once per log file, not once per line.
+    warnings = [r for r in caplog.records if "servername" in r.getMessage()]
+    assert len(warnings) == 1 and "other_access.log" in warnings[0].getMessage()
+
+
 def test_ignored_uris_are_left_out(client_cfg):
     client_cfg.logs.ignore_uris = ["/server-status"]
     now = time.time()

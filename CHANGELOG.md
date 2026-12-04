@@ -83,7 +83,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 
 - `tools/genlog.py` writes realistic access logs for trying Churn out, including a
   flooding address and a group of clients with faked user agents.
-- A pytest suite (73 tests) covering signing, log following, tallying, the path from
+- A pytest suite (74 tests) covering signing, log following, tallying, the path from
   a log line to a dashboard query, detection, the registry, the client's restart
   behaviour and the web layer's access rules. It uses no network.
 - Fixed while writing the tests: a complete log line longer than `max_line_bytes`
@@ -140,3 +140,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   figures are complete. The number of prefixes of a network and of addresses in a
   block is counted across machines instead of added up, which used to count the
   same prefix once per machine.
+- The client takes the site name from `servername` only. It used to fall back to
+  the Host header when a line had no `servername`, which let every invented Host
+  header become a site in the dashboard's Site menu. Such lines are now filed under
+  `(no servername)`, and the client logs one warning per log file.

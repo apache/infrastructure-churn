@@ -222,9 +222,15 @@ are the fields Churn uses:
 | `https_protocol`, `port` | TLS version, port | knowing whether the request came over HTTPS |
 | `geo_country` | two letter country code | the countries list |
 
-Fields that are missing are simply not counted. The site falls back to `vhost` when
-there is no `servername`. Query strings, referers and user names are in the logs but
-are never read, and never leave the web server.
+Fields that are missing are simply not counted. Query strings, referers and user
+names are in the logs but are never read, and never leave the web server.
+
+The site comes from `servername` and from nothing else. The Host header is whatever
+the visitor chose to send, and scanners send a great many invented ones, so it is
+never used as a site name: if it were, the Site menu of the dashboard would fill up
+with names that are not sites. A line that has no `servername` is filed under a site
+called `(no servername)`, and the client writes one warning to its log for each log
+file in which it finds such lines.
 
 ### What the client measures about the machine
 
@@ -612,7 +618,8 @@ There are five views.
   per-core heat map, load, memory, network, disk, Apache), visitor charts (requests,
   processing time percentiles, status classes, errors, unique clients, traffic),
   request origins by AS, prefix and address, user agents, and the most requested and
-  slowest paths.
+  slowest paths. The Site menu lists the virtual hosts the machine's logs name in
+  their `servername` field.
 - **Findings** lists what the detection rules turned up, currently and in the past.
 - **Clients** is the list of approved machines, where they are renamed, suspended
   and removed.

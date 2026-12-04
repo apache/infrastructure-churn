@@ -615,6 +615,29 @@ The client is running and approved but is not finding or not understanding the l
 - Remember that a freshly started client follows files from their end. On a quiet
   site there may simply have been no request yet.
 
+### The Site menu lists "(no servername)"
+
+Some log lines on that machine have no `servername` field, so Churn cannot tell
+which virtual host they belong to. Their requests are counted (they are in the
+machine's totals) and filed under this one name. The client's journal says which
+log file it is:
+
+```
+... has lines without a "servername" field. Their requests are filed under the site "(no servername)" ...
+```
+
+Add `\"servername\": \"%v\"` to that virtual host's log format. Churn deliberately
+does not use the Host header (`vhost`) in its place: visitors can put anything
+there, and every invented name would become a site.
+
+### The Site menu still lists names that are not sites
+
+Clients before this change used the Host header as the site name for lines without
+a `servername`. Names stored that way stay in the menu until 30 days
+(`retention.days`) have passed since they were last seen; nothing new is added to
+them once the client on that machine has been upgraded. The requests behind them
+are real and are part of the machine's totals.
+
 ### Numbers look too low on a very busy machine
 
 If the dashboard says "catching up" for a long time, the client cannot read the logs
