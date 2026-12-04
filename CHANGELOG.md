@@ -33,3 +33,29 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 - Generates its key on first start, registers with the server and waits for approval
   before reading any logs. After the first approval it backfills what today's log
   files already contained, once.
+
+### Server
+
+- asfquart application behind OAuth. Every page, asset and API call requires a login
+  with root access; the legacy `oauth.apache.org` endpoints are used. Listens on
+  loopback for Apache to proxy to. A `dev_login` switch for development is refused
+  on non-loopback addresses and for proxied requests.
+- Client registry with pending, approved, suspended and denied states, kept in
+  `registry.json`. Admin actions: approve, deny, suspend, resume, rename, remove
+  (keeping or deleting the stored data).
+- Packets are accepted on the web loop and verified, unpacked and stored by worker
+  threads. Replayed, forged and badly timed packets are refused, and the reason is
+  shown per client and logged.
+- One SQLite file per client. Time series at three levels of detail (5 seconds for
+  2 hours, 1 minute for 48 hours, 10 minutes for 30 days) and top lists per
+  10 minutes and per day, trimmed once a period has closed.
+- IP data loaded the way `sg2.py` does it (pyasn routing table, AS names, ASF host
+  list), including its rule that IPv4 announcements wider than a /8 are ignored and
+  that unrouted addresses are grouped by their own /24 or /64.
+- User agents are sorted into browser, bot, tool, faked and other, with the reason
+  recorded for every faked one.
+- Detection of origins (address, prefix, AS) with unusually many requests or bytes,
+  an outsized share, many faked user agents or mostly error responses; findings open
+  and close on their own and can be posted to a webhook.
+- Started with its own runner instead of asfquart's `runx()`, so that changing source
+  files does not restart a running server.
