@@ -3,7 +3,13 @@
 import time
 
 from churn.client import tally
-from tests.conftest import CHROME, CHROME_HINTS, log_line
+from tests.conftest import log_line
+
+# The client only passes these strings on; whether the version is a current one is
+# the server's business, so a fixed example will do here.
+CHROME = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/135.0.0.0 Safari/537.36")
+CHROME_HINTS = '"Chromium";v="135", "Google Chrome";v="135", "Not.A/Brand";v="99"'
 
 
 def test_line_is_parsed_with_and_without_the_marker():

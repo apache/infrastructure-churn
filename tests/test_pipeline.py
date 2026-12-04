@@ -12,7 +12,8 @@ import pytest
 from churn import wire
 from churn.client import tally
 from churn.server import detect, ingest, queries, registry, store, useragents
-from tests.conftest import CHROME, CHROME_HINTS, log_line
+from tests.browsers import CHROME, CHROME_HINTS
+from tests.conftest import log_line
 
 
 def packets_from(client_cfg, lines, start=None, force_late=False):

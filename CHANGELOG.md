@@ -106,3 +106,5 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   23 complaints it had about the existing code are fixed, by adding the missing
   annotations and, in a few places, by making the code say what it means more
   plainly; nothing changes in behaviour.
+- The tests are sorted into `tests/client/`, `tests/server/` and two shared files,
+  and the client's tests no longer import anything from the server.

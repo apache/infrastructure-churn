@@ -2,9 +2,11 @@
 
 import json
 import os
+import time
 
 from churn.client import main as client_main
 from churn.client import tailer, transport
+from tests.conftest import log_line
 
 
 def append(path, text: str):
@@ -48,9 +50,6 @@ def test_a_clean_stop_remembers_where_every_log_was_read_to(client_cfg, tmp_path
 
 
 def test_what_could_not_be_sent_at_shutdown_waits_in_the_spool(client_cfg, tmp_path):
-    from tests.conftest import log_line
-    import time
-
     path = tmp_path / "logs" / "a.log"
     append(path, "")
     client = started_client(client_cfg)

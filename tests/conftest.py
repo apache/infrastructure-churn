@@ -14,16 +14,12 @@ import json
 import pytest
 
 from churn import config
-from churn.server import useragents
+
+# This file is shared by the client's and the server's tests, and the client's are
+# also run on their own, without the server's dependencies installed. So nothing in
+# here may import from churn.server. Helpers that need the server live in browsers.py.
 
 MARKER = b"<%JSON:apache_access%> "
-# The classifier works out which Chrome is current from today's date, and calls a
-# version from the far future or the distant past a fake. Tests ask it what "current"
-# is instead of naming a version that would go stale.
-CHROME_VERSION = useragents.UAClassifier().chrome_now
-CHROME = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-          f"Chrome/{CHROME_VERSION}.0.0.0 Safari/537.36")
-CHROME_HINTS = f'"Chromium";v="{CHROME_VERSION}", "Google Chrome";v="{CHROME_VERSION}", "Not.A/Brand";v="99"'
 
 
 def log_line(when: float, ip: str = "192.0.2.10", status: int = 200, uri: str = "/index.html",
