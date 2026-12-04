@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Churn</title>
+  <link rel="icon" href="static/img/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="static/css/dashboard.css">
+  <script src="static/js/theme.js"></script>
+  <script src="static/js/charts.js" defer></script>
+  <script src="static/js/dashboard.js" defer></script>
+</head>
+<body>
+<div class="masthead" id="masthead">
+<header class="topbar">
+  <div class="brand">
+    <img src="static/img/favicon.svg" alt="" width="22" height="22">
+    <div>
+      <h1>Churn</h1>
+      <div class="host"><span id="context">Fleet overview</span></div>
+    </div>
+  </div>
+  <div class="filters" role="toolbar" aria-label="What to show">
+    <label class="pick"><span class="filter-label">Machine</span>
+      <select id="pick-client"><option value="all">All machines</option></select></label>
+    <label class="pick" id="pick-site-wrap" hidden><span class="filter-label">Site</span>
+      <select id="pick-site"><option value="">All sites</option></select></label>
+    <span class="filter-label">Period</span>
+    <div class="seg" id="range">
+      <button type="button" data-range="15m">15 min</button>
+      <button type="button" data-range="1h" aria-pressed="true">1 h</button>
+      <button type="button" data-range="6h">6 h</button>
+      <button type="button" data-range="24h">24 h</button>
+      <button type="button" data-range="7d">7 d</button>
+      <button type="button" data-range="30d">30 d</button>
+    </div>
+  </div>
+  <div class="status">
+    <span class="live" id="live"><span class="dot"></span><span id="live-text">connecting…</span></span>
+    <span class="who" id="who"></span>
+    <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+  </div>
+</header>
+<nav class="secnav" id="tabs" aria-label="Views">
+  <a href="#fleet" data-view="fleet">Fleet</a>
+  <a href="#machine" data-view="machine">Machine</a>
+  <a href="#findings" data-view="findings">Findings <span class="badge" id="badge-findings" hidden></span></a>
+  <a href="#clients" data-view="clients">Clients</a>
+  <a href="#pending" data-view="pending">Pending approvals <span class="badge attn" id="badge-pending" hidden></span></a>
+</nav>
+</div>
+
+<main>
+  <div class="banner" id="dev-banner" hidden>
+    Development login is on: nobody is asked to sign in and everyone is treated as root. Never run a real server like this.
+  </div>
+  <div class="banner error" id="error-banner" hidden></div>
+
+  <!-- ============================================================== fleet -->
+  <section id="view-fleet" class="view">
+    <div class="tiles-row top-gap" id="fleet-tiles"></div>
+    <div class="grid two" id="fleet-charts"></div>
+    <h2>Machines</h2>
+    <p class="section-note">One row per approved client, with what it reported in its latest packet. Click a row to open that machine.</p>
+    <article class="card wide"><div class="table-wrap" id="fleet-machines"></div></article>
+    <h2>Where requests come from, across the fleet</h2>
+    <p class="section-note" id="fleet-tables-note"></p>
+    <div class="grid tables" id="fleet-tables"></div>
+  </section>
+
+  <!-- ============================================================ machine -->
+  <section id="view-machine" class="view" hidden>
+    <div class="empty-state" id="machine-empty" hidden>
+      <p>Pick a machine from the menu at the top, or click one in the Fleet view.</p>
+    </div>
+    <div id="machine-body" hidden>
+      <div class="finding-strip" id="machine-findings" hidden></div>
+      <div class="tiles-row top-gap" id="machine-tiles"></div>
+
+      <div id="machine-system">
+        <h2 id="h-system">System</h2>
+        <div class="grid three" id="system-charts"></div>
+      </div>
+
+      <h2 id="h-visitors">Visitors</h2>
+      <p class="section-note" id="visitors-note"></p>
+      <div class="grid three" id="visitor-charts"></div>
+      <div class="grid three chart-gap" id="visitor-bars"></div>
+
+      <h2 id="h-origins">Request origins</h2>
+      <p class="section-note">Addresses are grouped by the network prefix that announces them in BGP and by the
+        autonomous system (AS) that owns it. An address no announcement covers is filed under its own /24 (or /64 for IPv6).</p>
+      <div class="grid tables" id="origin-tables"></div>
+
+      <h2 id="h-agents">User agents</h2>
+      <p class="section-note">Every request is sorted into one of five kinds: a real <strong>browser</strong>, a
+        <strong>bot</strong> that says what it is, a <strong>tool</strong> or script, a <strong>faked</strong> user agent
+        (it claims to be a browser or a well-known crawler, and something contradicts that), or <strong>other</strong>.</p>
+      <div class="grid three" id="agent-charts"></div>
+      <div class="grid tables chart-gap" id="agent-tables"></div>
+
+      <h2 id="h-content">What was asked for</h2>
+      <div class="grid tables" id="content-tables"></div>
+    </div>
+  </section>
+
+  <!-- =========================================================== findings -->
+  <section id="view-findings" class="view" hidden>
+    <div class="view-head">
+      <h2>Findings</h2>
+      <div class="seg small" id="findings-state">
+        <button type="button" data-state="active" aria-pressed="true">Active</button>
+        <button type="button" data-state="all">Active and past</button>
+      </div>
+    </div>
+    <p class="section-note">An origin is listed here when it sends unusually many requests or bytes, takes an outsized
+      share of a machine's traffic, sends many requests with a faked user agent, or gets almost nothing but errors back.
+      A finding closes by itself once the origin has been quiet for a while.</p>
+    <article class="card wide"><div class="table-wrap" id="findings-table"></div></article>
+  </section>
+
+  <!-- ============================================================ clients -->
+  <section id="view-clients" class="view" hidden>
+    <h2>Approved clients</h2>
+    <p class="section-note">These machines may send data. Suspending one makes the server refuse its packets but keeps
+      everything it has sent so far. Removing one takes it off this list; you choose whether its stored data goes too.</p>
+    <article class="card wide"><div class="table-wrap" id="clients-table"></div></article>
+  </section>
+
+  <!-- ============================================================ pending -->
+  <section id="view-pending" class="view" hidden>
+    <h2>Pending approvals</h2>
+    <p class="section-note">Clients that have registered and are waiting. Nothing they send is stored until you approve
+      them. Compare the fingerprint with the one the client prints in its log (or with <code>churn-client --show-id</code>)
+      before approving.</p>
+    <article class="card wide"><div class="table-wrap" id="pending-table"></div></article>
+    <h2>Denied</h2>
+    <p class="section-note">Keys that were refused. They stay refused until you forget them (the client may then ask
+      again) or approve them after all.</p>
+    <article class="card wide"><div class="table-wrap" id="denied-table"></div></article>
+  </section>
+</main>
+
+<dialog id="dialog">
+  <form method="dialog" id="dialog-form">
+    <h3 id="dialog-title"></h3>
+    <div id="dialog-body"></div>
+    <div class="dialog-actions" id="dialog-actions"></div>
+  </form>
+</dialog>
+
+<footer class="footer" id="footer"></footer>
+</body>
+</html>

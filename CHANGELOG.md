@@ -59,3 +59,14 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   and close on their own and can be posted to a webhook.
 - Started with its own runner instead of asfquart's `runx()`, so that changing source
   files does not restart a running server.
+
+### Dashboard
+
+- Five views: Fleet, Machine (optionally one site), Findings, Clients and Pending
+  approvals, with periods from 15 minutes to 30 days, a table behind every chart,
+  and light and dark themes.
+- Hand-written JavaScript and canvas charts with no framework and no build step.
+  Every asset is served by the Churn server itself, and a Content-Security-Policy
+  forbids requests to any other host.
+- Dashboard files are sent with `Cache-Control: no-cache`, so browsers pick up a new
+  version on the next reload after an upgrade.
