@@ -108,3 +108,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   plainly; nothing changes in behaviour.
 - The tests are sorted into `tests/client/`, `tests/server/` and two shared files,
   and the client's tests no longer import anything from the server.
+- Two GitHub Actions workflows, `Client` and `Server`, run the tests and the type
+  checks when files in their part of the tree change. The client's jobs run without
+  the server's dependencies installed, and one extra client job checks that the
+  server still reads the packets the client builds.

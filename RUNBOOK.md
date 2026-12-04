@@ -683,6 +683,7 @@ dashboard.
 | `.venv/bin/churn-server --config FILE` | runs the server with another configuration |
 | `.venv/bin/churn-server --refresh-ipdata` | downloads the IP datasets now, then exits |
 | `uv run --extra server pytest` | runs the tests (on a development checkout) |
+| `uv run --extra server mypy` | runs the type checks (on a development checkout) |
 
 Both programs read `/opt/churn/churn.yaml` or `/opt/churn/server.yaml` unless told
 otherwise with `--config` or the `CHURN_CONFIG` environment variable.

@@ -701,11 +701,18 @@ churn/
 bin/churn-launch       picks server or client by host name
 systemd/churn.service  the unit file
 tools/genlog.py        writes realistic test logs
-tests/                 pytest suite
+tests/
+  client/              tests that need nothing but the client
+  server/              tests of the server and the web layer
+  test_wire.py         the signing and packet code both halves share
+  test_pipeline.py     a log line through the client into the server and back out
+.github/workflows/     the checks GitHub runs (see below)
 docs/bbq/              the design decisions this was built from
 ```
 
-Run the tests with:
+### Tests and type checks
+
+Run all the tests with:
 
 ```bash
 uv run --extra server pytest
@@ -714,6 +721,56 @@ uv run --extra server pytest
 They cover signing, log following through rotation and restarts, tallying, the full
 path from a log line to a dashboard query, detection, the registry, and the web
 layer including who is let in. Nothing in the test suite uses the network.
+
+The code carries type annotations, and [mypy](https://mypy-lang.org/) checks that
+they hold together:
+
+```bash
+uv run --extra server mypy
+```
+
+Its settings are in `pyproject.toml`. It also looks inside functions that have no
+annotations of their own, so a mistake such as treating a value that may be `None`
+as if it were always there is reported wherever it happens.
+
+### What GitHub checks
+
+Two workflows run the same tests and type checks on GitHub, on every pull request
+and on every push to `main`. Each one only starts when something it covers has
+changed.
+
+| Workflow | Starts when these change | Jobs |
+|----------|--------------------------|------|
+| [Client](.github/workflows/client.yml) | `churn/client/`, `tests/client/` | client tests; type checks; "server still reads the client's packets" |
+| [Server](.github/workflows/server.yml) | `churn/server/` (dashboard files included), `tests/server/` | server tests; type checks |
+
+Both also start when something they share changes: `churn/config.py`,
+`churn/wire.py`, the shared tests, `pyproject.toml`, `uv.lock`, `.python-version`,
+or the workflow files themselves. A change to the README alone starts neither.
+
+Two things about them are deliberate. The client's tests and type checks run in an
+environment **without** the server's dependencies, so a client that accidentally
+starts to need asfquart or pyasn fails there before it fails on a web server. And
+the client workflow has one job that does install the server's side: it runs
+`tests/test_pipeline.py`, because the likeliest way to break the server is to change
+what the client puts in a packet.
+
+The steps all jobs share (Python from `.python-version`, a pinned uv, the locked
+dependencies) are in `.github/actions/setup/action.yml`. The workflows use only
+actions published by GitHub itself (`actions/checkout`, `actions/setup-python`,
+`actions/cache`); uv is installed with pip, so there is no third-party action to
+review or pin.
+
+To run locally what a workflow runs, look at its `run:` lines. For the client, for
+example:
+
+```bash
+uv run pytest tests/client tests/test_wire.py
+```
+
+```bash
+uv run mypy churn/client churn/config.py churn/wire.py
+```
 
 The server is started with its own small runner and not with asfquart's `runx()`.
 `runx()` watches the source files and restarts the process when one changes, which

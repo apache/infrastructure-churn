@@ -1,0 +1,54 @@
+# The steps every Churn job starts with, kept in one place so that the Python and uv
+# versions are only written down once. The calling job must check the repository out
+# first; a local action like this one cannot be found before that.
+
+name: Set up Churn
+description: Installs Python, uv and Churn's locked dependencies.
+
+inputs:
+  extras:
+    description: >-
+      Optional dependency sets to install on top of the client's, separated by spaces.
+      Jobs that run server code pass "server". The client's own jobs pass nothing,
+      so they also prove that the client works without the server's dependencies.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # The same interpreter as on the machines Churn runs on (see .python-version).
+    - name: Install Python
+      uses: actions/setup-python@v7
+      with:
+        python-version-file: .python-version
+
+    # What uv has downloaded and built before. Without it pyasn, which the server
+    # needs and which has no ready-made packages, is compiled again on every run.
+    - name: Restore the uv cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/uv
+        key: uv-${{ runner.os }}-${{ inputs.extras || 'client' }}-${{ hashFiles('.python-version', 'uv.lock') }}
+
+    - name: Install uv
+      shell: bash
+      env:
+        # The version uv.lock was written with. Raise it when you raise it locally.
+        UV_VERSION: "0.8.10"
+      run: python -m pip install --disable-pip-version-check "uv==${UV_VERSION}"
+
+    # --locked makes this fail when pyproject.toml was changed without updating
+    # uv.lock, instead of quietly testing something other than what gets deployed.
+    - name: Install Churn and its dependencies
+      shell: bash
+      env:
+        EXTRAS: ${{ inputs.extras }}
+        # Use the Python installed above; never fetch another one.
+        UV_PYTHON_DOWNLOADS: never
+      run: |
+        args=()
+        for extra in $EXTRAS; do
+          args+=(--extra "$extra")
+        done
+        uv sync --locked "${args[@]}"
