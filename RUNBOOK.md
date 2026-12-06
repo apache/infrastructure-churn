@@ -530,9 +530,10 @@ The Clients tab lists the size of each machine's file. Options, mildest first:
 3. Shorten `retention`, or lower the `tables.keep_*` settings, which bound how many
    addresses, networks and user agents are remembered per closed period. The largest
    of these lists is usually the one behind the dashboard's looking glass, which
-   user agent each address sent: `keep_pairs_per_bucket` and `keep_pairs_per_day`.
-   Lowering them makes a filtered page show fewer user agents per address, and
-   nothing else.
+   user agent each address sent (`keep_pairs_per_bucket`, `keep_pairs_per_day`),
+   together with which paths it asked for (`keep_paths_per_bucket`,
+   `keep_paths_per_day`). Lowering them makes a filtered page show fewer user agents
+   and paths per address, and nothing else.
 4. Give freed space back to the file system. SQLite reuses freed pages but does not
    shrink the file by itself:
 
@@ -671,7 +672,13 @@ only the busiest entries of every closed period.
   the upgrade; nothing has to be done by hand.
 - The charts have gaps: the origin or user agent was too small in those periods to
   be kept. The totals of the machine still include its requests.
-- There is no list of paths: what a single address asked for is not recorded.
+- "Paths it asked for" is empty: the client on that web server is from before paths
+  were reported per address, or `limits.max_paths_per_packet` is 0 in its
+  `churn.yaml`. Upgrade the client; the list fills from then on, not backwards.
+- "Paths it asked for" adds up to far less than the requests: a crawler that asks
+  for thousands of different pages once each has no busiest paths, and only some of
+  them are kept. `tables.keep_paths_per_bucket` and `tables.keep_paths_per_day` on
+  the server decide how many.
 
 ### Numbers look too low on a very busy machine
 
@@ -680,7 +687,10 @@ as fast as Apache writes them. If it says "origin list capped", more than 5000
 distinct combinations of site, address and user agent occurred in five seconds; the
 totals are still exact, but the per-address lists miss the overflow. Raise
 `limits.max_origins_per_packet` (and, on the server, make sure
-`ingest.max_unpacked_mb` leaves room).
+`ingest.max_unpacked_mb` leaves room). "path list capped" is the same thing for the
+list of which address asked for which path: more than 5000 different combinations
+in one packet. Only the "Paths it asked for" list of a filtered page misses the
+overflow; the setting is `limits.max_paths_per_packet`.
 
 ### The spool keeps growing
 

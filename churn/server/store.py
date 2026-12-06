@@ -19,9 +19,14 @@ its busiest entries, so the long tail of one-off visitors does not pile up forev
 One more tally, the *pairs*, records which user agent each address sent. It is what
 lets the dashboard zoom in on one origin and list its user agents, or on one user
 agent and list where it comes from. Pairs are the most numerous thing there is, so
-the user agent is stored as a number (see agent_id) with its text kept once, and a
+the user agent is stored as a number (see text_id) with its text kept once, and a
 closed bucket keeps only its busiest pairs plus the leading few of every address
 and user agent that made the top lists.
+
+The *paths* tally is the same idea one step further: which path an address asked
+for, with which user agent. Clients send it from the version that introduced it on.
+Paths are numbered like user agents, and a closed bucket keeps its busiest rows and
+the most requested path of every address that made the address list.
 
 Each store is only ever written by one thread (its ingest worker). The dashboard
 reads through separate read-only connections, which SQLite's write-ahead log allows
@@ -103,6 +108,15 @@ CREATE INDEX IF NOT EXISTS pair_stats_agent ON pair_stats (res, bucket, agent);
 CREATE TABLE IF NOT EXISTS agent_names (
     agent INTEGER PRIMARY KEY, ua TEXT NOT NULL, family TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS agent_names_name ON agent_names (name);
+CREATE TABLE IF NOT EXISTS path_stats (
+    res INTEGER NOT NULL, bucket INTEGER NOT NULL, site TEXT NOT NULL, ip TEXT NOT NULL,
+    agent INTEGER NOT NULL, uri INTEGER NOT NULL,
+    asn INTEGER NOT NULL DEFAULT 0, prefix TEXT NOT NULL DEFAULT '',
+    reqs INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, dur INTEGER NOT NULL DEFAULT 0,
+    errs INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (res, bucket, site, ip, agent, uri));
+CREATE INDEX IF NOT EXISTS path_stats_agent ON path_stats (res, bucket, agent);
+CREATE TABLE IF NOT EXISTS uri_names (uri INTEGER PRIMARY KEY, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dim_stats (
     res INTEGER NOT NULL, bucket INTEGER NOT NULL, site TEXT NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,
     reqs INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, dur INTEGER NOT NULL DEFAULT 0,
@@ -148,6 +162,12 @@ INSERT INTO dim_stats (res, bucket, site, dim, key, reqs, bytes, dur, errs)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (res, bucket, site, dim, key) DO UPDATE SET {_COUNTERS}, errs=errs+excluded.errs"""
 
+PATH_UPSERT = f"""
+INSERT INTO path_stats (res, bucket, site, ip, agent, uri, asn, prefix, reqs, bytes, dur, errs)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (res, bucket, site, ip, agent, uri) DO UPDATE SET asn=excluded.asn, prefix=excluded.prefix,
+    {_COUNTERS}, errs=errs+excluded.errs"""
+
 POINT_UPSERT = """
 INSERT INTO points (tier, site, ts, data) VALUES (?, ?, ?, ?)
 ON CONFLICT (tier, site, ts) DO UPDATE SET data=excluded.data"""
@@ -166,9 +186,9 @@ class PacketError(ValueError):
     """A packet that cannot be used. The message is safe to log."""
 
 
-@functools.lru_cache(maxsize=100_000)
-def agent_id(text: str) -> int:
-    """The number a user agent string goes by in the pairs table.
+@functools.lru_cache(maxsize=200_000)
+def text_id(text: str) -> int:
+    """The number a user agent string or a path goes by in the pairs and paths tables.
 
     It is worked out from the text alone, so the dashboard can ask for a user agent
     without a lookup, and two machines give the same string the same number. 63 bits
@@ -176,6 +196,9 @@ def agent_id(text: str) -> int:
     """
     digest = hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest()
     return int.from_bytes(digest, "big") >> 1
+
+
+agent_id = text_id
 
 
 def _n(value) -> int:
@@ -306,6 +329,8 @@ class ClientStore:
         self._dim: dict[tuple, list] = {}
         self._pair: dict[tuple, list] = {}
         self._names: dict[int, tuple] = {}         # agent number -> (text, family, name)
+        self._path: dict[tuple, list] = {}
+        self._uris: dict[int, str] = {}            # path number -> its text
         self._sites: dict[str, int] = {}
         self._dirty: set[tuple[int, int]] = set()  # (res, bucket) changed since their last trim
         self._last_flush = time.monotonic()
@@ -383,7 +408,13 @@ class ClientStore:
             raise PacketError("packet has no site list")
         if not isinstance(agents, list) or not isinstance(origins, list):
             raise PacketError("packet has no origin list")
-        if len(sites) > MAX_SITES_PER_PACKET or len(origins) > MAX_ROWS_PER_PACKET:
+        # Clients from before paths were reported per address send neither of these.
+        path_names = packet.get("path_names")
+        paths = packet.get("paths")
+        if not isinstance(path_names, list) or not isinstance(paths, list):
+            path_names, paths = [], []
+        if (len(sites) > MAX_SITES_PER_PACKET or len(origins) > MAX_ROWS_PER_PACKET
+                or len(paths) > MAX_ROWS_PER_PACKET):
             raise PacketError("packet is larger than the server accepts")
         site_names = [str(s)[:120] for s in site_names]
 
@@ -487,6 +518,30 @@ class ClientStore:
             tally[5] += e4
             tally[6] += e5
 
+        for row in paths:
+            try:
+                si, ip, ai, ui, reqs, nbytes, dur, errs = row
+                site = site_names[si]
+                text = agents[ai][0]
+                uri = str(path_names[ui])[:200]
+            except (ValueError, TypeError, IndexError):
+                continue
+            reqs = _n(reqs)
+            ip = str(ip)[:64]
+            if not reqs or not ip:
+                continue
+            asn, prefix = lookup(ip)
+            number = text_id(uri)
+            path_key = (bucket, site, ip, agent_id(ua.key_of(str(text or ""))), number)
+            tally = self._path.get(path_key)
+            if tally is None:
+                tally = self._path[path_key] = [asn, prefix, 0, 0, 0, 0]
+                self._uris[number] = uri
+            tally[2] += reqs
+            tally[3] += _n(nbytes)
+            tally[4] += _n(dur)
+            tally[5] += _n(errs)
+
         for row in (packet.get("uris") or [])[:2000]:
             try:
                 si, uri, reqs, nbytes, dur, errs = row
@@ -582,7 +637,7 @@ class ClientStore:
     def flush(self) -> None:
         """Writes the tallies gathered since the last flush to the database."""
         self._last_flush = time.monotonic()
-        if not (self._ip or self._net or self._ua or self._dim or self._pair or self._sites):
+        if not (self._ip or self._net or self._ua or self._dim or self._pair or self._path or self._sites):
             return
         ip, self._ip = self._ip, {}
         net, self._net = self._net, {}
@@ -590,6 +645,8 @@ class ClientStore:
         dims, self._dim = self._dim, {}
         pairs, self._pair = self._pair, {}
         names, self._names = self._names, {}
+        paths, self._path = self._path, {}
+        uris, self._uris = self._uris, {}
         sites, self._sites = self._sites, {}
         conn = self.conn
         conn.execute("BEGIN")
@@ -608,8 +665,12 @@ class ClientStore:
                 conn.executemany(PAIR_UPSERT, (
                     (res, b // size * size, site, addr, number, verdict, reason, *vals)
                     for (b, site, addr, number, verdict, reason), vals in pairs.items()))
+                conn.executemany(PATH_UPSERT, (
+                    (res, b // size * size, site, addr, agent, uri, *vals)
+                    for (b, site, addr, agent, uri), vals in paths.items()))
             conn.executemany("INSERT OR IGNORE INTO agent_names (agent, ua, family, name) VALUES (?, ?, ?, ?)",
                              ((number, *row) for number, row in names.items()))
+            conn.executemany("INSERT OR IGNORE INTO uri_names (uri, text) VALUES (?, ?)", uris.items())
             conn.executemany(
                 "INSERT INTO sites (site, first_seen, last_seen) VALUES (?, ?, ?) "
                 "ON CONFLICT (site) DO UPDATE SET first_seen=MIN(first_seen, excluded.first_seen), "
@@ -638,13 +699,15 @@ class ClientStore:
                     continue            # still filling (with a little grace for stragglers)
                 self._trim(res, bucket, int(tables.keep_ips_per_bucket), int(tables.keep_ips_per_site),
                            int(tables.keep_nets_per_site), int(tables.keep_agents_per_site),
-                           int(tables.keep_dims_per_site), int(tables.keep_pairs_per_bucket))
+                           int(tables.keep_dims_per_site), int(tables.keep_pairs_per_bucket),
+                           int(tables.keep_paths_per_bucket))
             else:
                 if bucket + DAY > now and not trim_days:
                     continue            # today: trimmed once an hour, not every minute
                 self._trim(res, bucket, int(tables.keep_ips_per_day), int(tables.keep_ips_per_site) * 4,
                            int(tables.keep_nets_per_site) * 4, int(tables.keep_agents_per_site) * 2,
-                           int(tables.keep_dims_per_site) * 2, int(tables.keep_pairs_per_day))
+                           int(tables.keep_dims_per_site) * 2, int(tables.keep_pairs_per_day),
+                           int(tables.keep_paths_per_day))
             self._dirty.discard((res, bucket))
         if trim_days:
             self._last_day_trim = now
@@ -653,7 +716,7 @@ class ClientStore:
             self.prune(now)
 
     def _trim(self, res: int, bucket: int, ips: int, ips_site: int, nets: int, agents: int, dims: int,
-              pairs: int) -> None:
+              pairs: int, paths: int) -> None:
         conn = self.conn
         args = {"res": res, "bucket": bucket}
         conn.execute("BEGIN")
@@ -722,6 +785,17 @@ class ClientStore:
                        OR (by_agent<=:k AND agent IN (
                                SELECT agent_id(ua) FROM ua_stats WHERE res=:res AND bucket=:bucket)))""",
                          {**args, "n": pairs, "k": PAIRS_PER_MEMBER})
+            # Paths: the busiest rows of the bucket, and the path every address that
+            # is still in the address list asked for most.
+            conn.execute("""
+                DELETE FROM path_stats WHERE res=:res AND bucket=:bucket AND rowid NOT IN (
+                    SELECT rid FROM (
+                        SELECT rowid rid, ip, ROW_NUMBER() OVER (ORDER BY reqs DESC) by_r,
+                               ROW_NUMBER() OVER (PARTITION BY ip ORDER BY reqs DESC) by_ip
+                        FROM path_stats WHERE res=:res AND bucket=:bucket)
+                    WHERE by_r<=:n
+                       OR (by_ip=1 AND ip IN (SELECT ip FROM ip_stats WHERE res=:res AND bucket=:bucket)))""",
+                         {**args, "n": paths})
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -738,7 +812,7 @@ class ClientStore:
             conn.execute("DELETE FROM points WHERE tier=? AND ts<?", (TIER_RAW, raw_before))
             conn.execute("DELETE FROM points WHERE tier=? AND ts<?", (TIER_MINUTE, minute_before))
             conn.execute("DELETE FROM points WHERE tier=? AND ts<?", (TIER_TEN, ten_before))
-            for table in ("ip_stats", "net_stats", "ua_stats", "dim_stats", "pair_stats"):
+            for table in ("ip_stats", "net_stats", "ua_stats", "dim_stats", "pair_stats", "path_stats"):
                 conn.execute(f"DELETE FROM {table} WHERE res=? AND bucket<?", (RES_FINE, minute_before - FINE))
                 conn.execute(f"DELETE FROM {table} WHERE res=? AND bucket<?", (RES_DAY, ten_before - DAY))
             conn.execute("DELETE FROM findings WHERE active=0 AND last_seen<?",
@@ -748,6 +822,7 @@ class ClientStore:
                 # The text of user agents no pair refers to any more.
                 self._last_name_prune = now
                 conn.execute("DELETE FROM agent_names WHERE agent NOT IN (SELECT agent FROM pair_stats)")
+                conn.execute("DELETE FROM uri_names WHERE uri NOT IN (SELECT uri FROM path_stats)")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")

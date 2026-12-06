@@ -445,6 +445,85 @@ def test_a_closed_period_keeps_its_busiest_pairs_and_some_of_everything_listed(c
     assert [(row["ua"], row["reqs"]) for row in one["agents"]] == [("probe/11.0", 12), ("probe/10.0", 11), ("probe/9.0", 10)]
 
 
+def test_zooming_in_lists_the_paths_that_were_asked_for(tmp_path, client_cfg, server_cfg, ipdata, db):
+    s, path = db
+    now = time.time()
+    scraper, reader = "192.0.2.10", "192.0.2.77"
+    lines = (
+        [log_line(now - 1, ip=scraper, uri="/search", size=200, duration=4000) for _ in range(6)]
+        + [log_line(now - 1, ip=scraper, uri="/login", status=403) for _ in range(3)]
+        + [log_line(now - 1, ip=scraper, uri="/search", agent=PYTHON, site="other.example.org") for _ in range(2)]
+        + [browser_line(now - 1, reader, uri="/") for _ in range(4)]
+        + [browser_line(now - 1, reader, uri="/search")]
+    )
+    store_lines(s, client_cfg, lines, now)
+
+    def asked(focus, site=""):
+        return [(row["uri"], row["reqs"], row["errs"]) for row in zoom(path, ipdata, now, focus, site)["paths"]]
+
+    assert asked(f"ip:{scraper}") == [("/search", 8, 0), ("/login", 3, 3)]
+    assert asked(f"ip:{scraper}", site="other.example.org") == [("/search", 2, 0)]
+    first = zoom(path, ipdata, now, f"ip:{scraper}")["paths"][0]
+    assert (first["bytes"], first["avg_ms"]) == (6 * 200 + 2 * 1000, round((6 * 4000 + 2 * 1500) / 8 / 1000, 2))
+    # A prefix, a network or a block adds its addresses up...
+    for wider in ("prefix:192.0.2.0/24", "asn:64500", "block:192.0.2.0/24"):
+        assert asked(wider) == [("/search", 9, 0), ("/", 4, 0), ("/login", 3, 3)], wider
+    # ...and a user agent has paths of its own, whoever sent it.
+    assert asked("ua:" + PYTHON) == [("/search", 2, 0)]
+    assert asked("ua:" + CHROME) == [("/", 4, 0), ("/search", 1, 0)]
+
+    # Across machines the same path is one row.
+    path_two = str(tmp_path / "second.sqlite")
+    second = store.ClientStore(path_two, server_cfg, ipdata, useragents.UAClassifier())
+    try:
+        store_lines(second, client_cfg, [log_line(now - 1, ip=scraper, uri="/login", status=403)] * 5, now)
+    finally:
+        second.close()
+    both = zoom([("id1", "web1", path), ("id2", "web2", path_two)], ipdata, now, f"ip:{scraper}")
+    assert [(row["uri"], row["reqs"]) for row in both["paths"]] == [("/login", 8), ("/search", 8)]
+
+
+def test_a_client_from_before_paths_were_reported_is_still_understood(client_cfg, ipdata, db):
+    s, path = db
+    now = time.time()
+    packets = packets_from(client_cfg, [log_line(now - 1, uri="/old") for _ in range(4)])
+    for seq, packet in enumerate(packets, 1):
+        del packet["paths"], packet["path_names"]
+        s.ingest(wire.unpack(wire.pack(packet), 1 << 24), seq, now)
+    s.flush()
+    one = zoom(path, ipdata, now, "ip:192.0.2.10")
+    assert one["totals"]["reqs"] == 4 and one["paths"] == [] and len(one["agents"]) == 1
+    # Nor does a list that makes no sense do any harm.
+    (packet,) = packets_from(client_cfg, [log_line(now - 1, uri="/new")])
+    packet["paths"] += [[99, "192.0.2.10", 0, 0, 1, 1, 1, 0], [0, "192.0.2.10", 0, 99, 1, 1, 1, 0], "nonsense", [0, "", 0, 0, 1, 1, 1, 0]]
+    s.ingest(wire.unpack(wire.pack(packet), 1 << 24), 9, now)
+    s.flush()
+    assert [(row["uri"], row["reqs"]) for row in zoom(path, ipdata, now, "ip:192.0.2.10")["paths"]] == [("/new", 1)]
+
+
+def test_a_closed_period_keeps_its_busiest_paths_and_one_for_every_listed_address(client_cfg, server_cfg, ipdata, db):
+    s, path = db
+    server_cfg.tables.keep_paths_per_bucket = 3
+    now = time.time()
+    then = (int(now) // 600 - 3) * 600 + 30
+    # A crawler that walks ten pages, asking for page i a total of i + 1 times, and
+    # four addresses that each ask for one page of their own, twice.
+    lines = [log_line(then, ip="192.0.2.10", uri=f"/page/{i}") for i in range(10) for _ in range(i + 1)]
+    for n in range(4):
+        lines += [log_line(then, ip=f"198.51.100.{n + 1}", uri=f"/own/{n}") for _ in range(2)]
+    for seq, packet in enumerate(packets_from(client_cfg, lines, force_late=True), 1):
+        s.ingest(packet, seq, now)
+    s.flush()
+    assert s.conn.execute("SELECT COUNT(*) FROM path_stats WHERE res=0").fetchone()[0] == 14
+    s.maintain(now)
+    kept = s.conn.execute("SELECT ip, COUNT(*), SUM(reqs) FROM path_stats WHERE res=0 GROUP BY ip ORDER BY ip").fetchall()
+    # The three busiest rows are the crawler's; every other address keeps its one path.
+    assert kept == [("192.0.2.10", 3, 10 + 9 + 8)] + [(f"198.51.100.{n + 1}", 1, 2) for n in range(4)]
+    crawler = zoom(path, ipdata, now, "ip:192.0.2.10")
+    assert crawler["totals"]["reqs"] == 55                       # the address list still has all of it
+    assert [(row["uri"], row["reqs"]) for row in crawler["paths"]] == [("/page/9", 10), ("/page/8", 9), ("/page/7", 8)]
+
+
 def test_a_database_from_before_pairs_is_brought_up_to_date(tmp_path, client_cfg, server_cfg, ipdata):
     import sqlite3
     path = str(tmp_path / "old.sqlite")

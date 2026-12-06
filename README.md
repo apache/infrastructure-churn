@@ -326,6 +326,8 @@ its reason show up in the dashboard's Clients tab and in the server's log instea
   "agents":  [ [user agent, sec-ch-ua, platform, mobile], ... ],
   "origins": [ [site, address, agent, flags, requests, bytes, time, 4xx, 5xx], ... ],
   "uris":    [ [site, path, requests, bytes, time, errors], ... ],
+  "path_names": ["/index.html", ...],
+  "paths":   [ [site, address, agent, path, requests, bytes, time, errors], ... ],
   "hosts":   { "gitbox.apache.org": 412, ... },
   "cc":      [ [site, "BR", 17], ... ],
   "system":  { cpu, cores, memory, load, network, disk, apache },
@@ -336,6 +338,13 @@ its reason show up in the dashboard's Clients tab and in the server's log instea
 On a busy machine the origin list is cut off at 5000 rows per packet. The per-site
 totals are counted separately and stay exact; the dashboard notes when a client's
 origin list was capped.
+
+`paths` says which address asked for which path, with which user agent. It is what
+the dashboard's looking glass lists as "Paths it asked for". It is the longest list
+in a packet, at most one row per request, and has a limit of its own
+(`limits.max_paths_per_packet`, 5000; 0 leaves the list out). Paths are sent
+without their query strings, like everywhere else in Churn. A client from before
+this list existed simply does not send it, and the server carries on without.
 
 ### How a request is signed
 
@@ -498,6 +507,18 @@ its busiest pairs (`keep_pairs_per_bucket`, `keep_pairs_per_day`) and, on top of
 those, the three busiest of every address and of every user agent that is still in
 the top lists. That way anything the dashboard lists has something to show when
 you zoom in on it.
+
+The same goes for which paths an address asked for (`keep_paths_per_bucket`,
+`keep_paths_per_day`): a closed bucket keeps its busiest rows and, on top of those,
+the most requested path of every address still in the address list.
+
+These two lists can become the bulkiest things in a machine's file. A row takes
+about 200 bytes, indexes included (measured on a test machine). With the defaults
+the settings allow a very busy machine up to roughly 150 MB of paths and, if every
+listed address used three or more user agents, 350 MB of pairs; most addresses use
+one, so expect well under that. It has not been measured on a real busy machine.
+Lower the four `keep_pairs_*` and `keep_paths_*` settings if it is too much: the
+filtered pages then show fewer user agents and paths, and nothing else changes.
 
 Two details about the numbers:
 
@@ -739,6 +760,10 @@ What the filtered page shows:
   order the same way.
 - For an origin, the user agents it sent, each with its kind and, if it was judged
   to be faked, why.
+- The paths it asked for, with requests, processing time, traffic and the share of
+  errors per path. This needs a client recent enough to report them (see
+  [What is in a packet](#what-is-in-a-packet)); machines with an older client show
+  an empty list.
 - For a user agent, the networks, prefixes and addresses that sent it. A user agent
   can be looked at as one exact string, or as everything Churn reads as the same
   agent ("Chrome 126", "Googlebot"); in that case the exact strings are listed too.
@@ -758,8 +783,9 @@ Three things to know about the figures:
   An origin or user agent that was small at the time has gaps, and the lists of
   user agents per origin, or origins per user agent, can add up to less than the
   total shown above them.
-- Paths, status codes and countries are not recorded per origin or per user agent,
-  so the filtered page has no list of what an address asked for.
+- Status codes and countries are not recorded per origin or per user agent. The
+  share of errors is, and the paths are, for the busiest combinations of address,
+  user agent and path.
 
 ## Security
 
@@ -938,8 +964,9 @@ advance.
   user agent shows what the top lists kept about it, in their 10-minute and daily
   steps. Which user agent an address sent has only been recorded since the server
   was upgraded to keep it, and errors and processing time per user agent likewise;
-  for the time before, those parts of a filtered page are empty or too low. What a
-  single address asked for (paths, status codes) is not recorded at all.
+  for the time before, those parts of a filtered page are empty or too low. The
+  paths an address asked for are recorded from the moment the client on that web
+  server is upgraded as well; its status codes are not recorded per address at all.
 - **Across the fleet, an origin has to stand out somewhere.** For the fleet-wide
   origin lists every machine first names its own front-runners in the order asked
   for, eight times as many as the list shows (200 with the default `tables.top_n`

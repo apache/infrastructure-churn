@@ -91,6 +91,10 @@ tables:
   # every address and user agent that is in the lists.
   keep_pairs_per_bucket: 500
   keep_pairs_per_day: 5000
+  # Which paths each address asked for, also for zooming in. On top of this the
+  # most requested path of every address that is in the lists is kept.
+  keep_paths_per_bucket: 500
+  keep_paths_per_day: 5000
 
 # What makes an origin show up under Findings. All rates are averages over the
 # window, per machine.

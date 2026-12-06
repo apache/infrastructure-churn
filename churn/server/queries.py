@@ -872,7 +872,8 @@ def file_size(path: str) -> int:
 # ----------------------------------------------------------------------------------
 #
 # What the dashboard shows when it is zoomed in: how much the focus did over time,
-# on which sites and machines, and which user agents an origin sent. (Who sent a
+# on which sites and machines, which paths it asked for, and which user agents an
+# origin sent. (Who sent a
 # user agent is an origin list; see origins() above.) It is read from the tallies,
 # so it comes in their steps, 10 minutes or a day, and it only knows what the
 # tallies kept: something that was never among the busiest of a step has gaps.
@@ -890,8 +891,9 @@ def _focus_part(path: str, site: str, range_key: str, now: float, focus: Focus, 
     # ua_stats says what kind of client a row is in a column, as the pairs do.
     sums = _PAIR_SUMS if table == "ua_stats" else _ORIGIN_SUMS
     counts = "SUM(reqs) reqs, SUM(bytes) bytes, SUM(e4) e4, SUM(e5) e5"
+    pcond, pmore = _focus_cond(focus, "pair_stats")     # the pairs and the paths share their columns
     try:
-        part: dict[str, Any] = {"asn": None}
+        part: dict[str, Any] = {"asn": None, "paths": []}
         part["buckets"] = _rows(conn, f"SELECT bucket, {sums} FROM {table} WHERE {mine} GROUP BY bucket", margs)
         part["sites"] = _rows(conn, f"SELECT site, {sums} FROM {table} WHERE {mine} GROUP BY site "
                                     "ORDER BY reqs DESC LIMIT ?", margs + (limit,))
@@ -903,7 +905,6 @@ def _focus_part(path: str, site: str, range_key: str, now: float, focus: Focus, 
         else:
             row = conn.execute(f"SELECT asn FROM {table} WHERE {mine} ORDER BY bucket DESC LIMIT 1", margs).fetchone()
             part["asn"] = row[0] if row else None
-            pcond, pmore = _focus_cond(focus, "pair_stats")
             part["agents"] = _rows(conn, f"""
                 SELECT n.ua ua, n.name agent, g.verdict verdict, g.reason reason,
                        g.reqs reqs, g.bytes bytes, g.e4 e4, g.e5 e5
@@ -911,6 +912,14 @@ def _focus_part(path: str, site: str, range_key: str, now: float, focus: Focus, 
                       GROUP BY agent, verdict, reason ORDER BY reqs DESC LIMIT ?) g
                 LEFT JOIN agent_names n ON n.agent=g.agent ORDER BY g.reqs DESC""", args + pmore + (limit,))
         part["all"] = _origin_total(conn, site, since)
+        try:
+            part["paths"] = _rows(conn, f"""
+                SELECT n.text uri, g.reqs reqs, g.bytes bytes, g.dur dur, g.errs errs
+                FROM (SELECT uri, SUM(reqs) reqs, SUM(bytes) bytes, SUM(dur) dur, SUM(errs) errs
+                      FROM path_stats WHERE {where} AND {pcond} GROUP BY uri ORDER BY reqs DESC LIMIT ?) g
+                LEFT JOIN uri_names n ON n.uri=g.uri ORDER BY g.reqs DESC""", args + pmore + (limit,))
+        except sqlite3.OperationalError:
+            pass        # a database that has pairs, but is from before paths were kept
         return part
     except sqlite3.OperationalError:
         # A database from before this was kept, that has had no packet since.
@@ -943,6 +952,7 @@ def focus_activity(clients: list[tuple[str, str, str]], site: str, range_key: st
     buckets: dict[int, dict] = {}
     sites: dict[str, dict] = {}
     agents: dict[tuple, dict] = {}
+    paths: dict[str, dict] = {}
     machines: list[dict] = []
     total: dict = {}
     all_reqs = all_bytes = 0
@@ -963,6 +973,10 @@ def focus_activity(clients: list[tuple[str, str, str]], site: str, range_key: st
             machines.append({"client": client_id, "name": name, **_summary(here)})
         for row in part["sites"]:
             _add_fields(sites.setdefault(row["site"], {}), row)
+        for row in part["paths"]:
+            have = paths.setdefault(row["uri"] or "", {"reqs": 0, "bytes": 0, "dur": 0, "errs": 0})
+            for name in have:
+                have[name] += row[name] or 0
         for row in part["agents"]:
             have = agents.setdefault((row["ua"], row["verdict"], row["reason"]), dict(row, reqs=0, bytes=0, e4=0, e5=0))
             for name in ("reqs", "bytes", "e4", "e5"):
@@ -1004,6 +1018,9 @@ def focus_activity(clients: list[tuple[str, str, str]], site: str, range_key: st
     if focus.kind not in AGENT_KINDS and asn is not None:
         about.update(asn=asn, as_name=ipdata.as_name(asn))
 
+    path_rows = [{"uri": uri, "reqs": row["reqs"], "bytes": row["bytes"], "errs": row["errs"],
+                  "avg_ms": round(row["dur"] / max(1, row["reqs"]) / 1000.0, 2)} for uri, row in paths.items()]
+    path_rows.sort(key=lambda r: (-r["reqs"], r["uri"]))
     machines.sort(key=lambda r: -r["reqs"])
     site_rows = [{"site": name, **_summary(row)} for name, row in sites.items()]
     site_rows.sort(key=lambda r: -r["reqs"])
@@ -1014,4 +1031,5 @@ def focus_activity(clients: list[tuple[str, str, str]], site: str, range_key: st
         "totals": _summary(total) if total else None,
         "all": {"reqs": all_reqs, "bytes": all_bytes},
         "sites": site_rows[:top_n], "machines": machines[:top_n * 4], "agents": agent_rows,
+        "paths": path_rows[:top_n],
     }

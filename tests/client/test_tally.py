@@ -133,6 +133,44 @@ def test_origin_list_is_capped_but_totals_stay_exact(client_cfg):
     assert packet["stats"]["dropped_origins"] == 40
 
 
+def test_packet_says_which_address_asked_for_which_path(client_cfg):
+    now = time.time()
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", [log_line(now, ip="192.0.2.10", uri="/a", size=100, duration=2000)] * 3
+               + [log_line(now, ip="192.0.2.10", uri="/b", status=404)]
+               + [log_line(now, ip="192.0.2.10", uri="/a", agent="Wget/1.21")]
+               + [log_line(now, ip="198.51.100.5", uri="/a", site="other.example.org", status=503)])
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    names, agents, sites = packet["path_names"], packet["agents"], packet["site_names"]
+    assert names == ["/a", "/b"]                     # every path is written out once
+    rows = {(sites[si], ip, agents[ai][0], names[ui]): rest for si, ip, ai, ui, *rest in packet["paths"]}
+    assert rows == {
+        ("www.example.org", "192.0.2.10", "curl/8.5.0", "/a"): [3, 300, 6000, 0],
+        ("www.example.org", "192.0.2.10", "curl/8.5.0", "/b"): [1, 1000, 1500, 1],
+        ("www.example.org", "192.0.2.10", "Wget/1.21", "/a"): [1, 1000, 1500, 0],
+        ("other.example.org", "198.51.100.5", "curl/8.5.0", "/a"): [1, 1000, 1500, 1],
+    }
+    assert packet["stats"]["dropped_paths"] == 0
+
+
+def test_path_list_is_capped_and_can_be_switched_off(client_cfg):
+    client_cfg.limits.max_paths_per_packet = 10
+    now = time.time()
+    lines = [log_line(now, uri=f"/page/{i}") for i in range(50)]
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", lines)
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    assert len(packet["paths"]) == len(packet["path_names"]) == 10
+    assert packet["stats"]["dropped_paths"] == 40
+    assert packet["sites"]["www.example.org"]["r"] == 50      # the totals are not touched by the cap
+
+    client_cfg.limits.max_paths_per_packet = 0
+    agg = tally.Aggregator(client_cfg)
+    agg.ingest("x.log", lines)
+    packet = agg.take_live(0).to_packet("web1", client_cfg.limits)
+    assert packet["paths"] == [] and packet["path_names"] == [] and packet["stats"]["dropped_paths"] == 0
+
+
 def test_hyphenated_client_hint_fields_are_understood(client_cfg):
     now = time.time()
     hints = CHROME_HINTS

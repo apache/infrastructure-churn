@@ -60,6 +60,9 @@ limits:
   # A packet lists requests per (site, address, user agent). On a very busy machine
   # that list is cut off here; the totals stay exact and the dashboard says so.
   max_origins_per_packet: 5000
+  # Which paths each address asked for, for the dashboard's looking glass. This is
+  # the longest list in a packet. 0 leaves it out altogether.
+  max_paths_per_packet: 5000
   max_uris_per_packet: 40
   max_hosts_per_packet: 30
   # Most that is read from one file in one go, so a huge log cannot starve the rest.

@@ -46,6 +46,7 @@ CLIENT_DEFAULTS: dict = {
     "backfill": True,                   # send today's log contents once, after approval
     "limits": {
         "max_origins_per_packet": 5000,  # (site, IP, user agent) rows per packet
+        "max_paths_per_packet": 5000,    # (site, IP, user agent, path) rows per packet; 0 sends none
         "max_uris_per_packet": 40,
         "max_hosts_per_packet": 30,
         "max_read_mb_per_poll": 32,      # per file, so one huge log can't starve the rest
@@ -116,6 +117,8 @@ SERVER_DEFAULTS: dict = {
         "keep_dims_per_site": 100,
         "keep_pairs_per_bucket": 500,
         "keep_pairs_per_day": 5000,
+        "keep_paths_per_bucket": 500,
+        "keep_paths_per_day": 5000,
     },
     "detection": {
         "enabled": True,

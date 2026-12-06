@@ -555,6 +555,7 @@
     if (stats.bad_lines) notes.push(`${fmt.compact(stats.bad_lines)} lines not understood`);
     if (stats.oversized) notes.push(`${fmt.compact(stats.oversized)} overlong lines`);
     if (stats.dropped_origins) notes.push('origin list capped');
+    if (stats.dropped_paths) notes.push('path list capped');
     if (c.rejected) notes.push(`${c.rejected} packets refused`);
     const text = `v${c.version || '?'}` + (stats.files != null ? `, ${stats.files} logs` : '');
     return [text, notes.length ? h('span', { class: 'sub', title: c.reject_reason || '', text: notes.join(', ') }) : null];
@@ -1005,6 +1006,7 @@
     const tables = $('focus-tables');
     tableCard(tables, 'focusAgents', 'User agents', '');
     tableCard(tables, 'focusPlaces', 'Sites', '');
+    tableCard(tables, 'focusPaths', 'Paths it asked for', 'query strings are not recorded', null, true);
   }
   async function loadFocus() {
     buildFocus();
@@ -1051,8 +1053,8 @@
     $('focus-note').textContent =
       `Counted in ${data.step >= 86400 ? 'whole days (UTC)' : '10-minute steps'} from ${when(data.since)}. ` +
       'Churn keeps the busiest origins and user agents of every step, so something that was small at the time has gaps here. ' +
-      `Which address sent which user agent is kept for the busiest combinations only, so the ${agentKind ? 'origins' : 'user agents'} ` +
-      'listed below can add up to less than the total. Paths, status codes and countries are not recorded per origin or per user agent.';
+      `Which address sent which user agent, and asked for which path, is kept for the busiest combinations only, so the ${agentKind ? 'origins' : 'user agents'} ` +
+      'and the paths listed below can add up to less than the total. Status codes and countries are not recorded per origin or per user agent.';
 
     const t = data.totals;
     const places = fleet ? data.machines : data.sites;
@@ -1077,7 +1079,7 @@
     cards.focusReqs.sub.textContent = data.step >= 86400 ? 'averaged over each day' : 'averaged over 10-minute steps';
 
     $('focus-origin-head').textContent = agentKind ? 'Where it comes from' : f.kind === 'asn' ? 'Its prefixes and addresses' : 'Its addresses';
-    $('focus-more-head').textContent = fleet ? 'User agents and machines' : 'User agents and sites';
+    $('focus-more-head').textContent = fleet ? 'User agents, machines and paths' : 'User agents, sites and paths';
     const total = t ? t.reqs : 1;
     const errors = { label: 'Errors', num: true, cell: (r) => fmt.pct(pct(r.e4 + r.e5, r.reqs)) };
     cards.focusAgents.title.textContent = agentKind ? 'The exact strings, and how they were judged' : 'User agents it sent';
@@ -1110,6 +1112,14 @@
       renderTable(card.wrap, placeColumns({ label: 'Site', cls: 'key', cell: (r) => keyCell(r.site, null, pct(r.reqs, total)) }),
         data.sites, { onRow: state.site ? null : (r) => go({ site: r.site }), empty: 'Nothing recorded in this period' });
     }
+    renderTable(cards.focusPaths.wrap, [
+      { label: 'Path', cls: 'key', cell: (r) => keyCell(r.uri || '/', null, pct(r.reqs, total)) },
+      { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
+      { label: 'Share', num: true, cell: (r) => fmt.pct(pct(r.reqs, total)) },
+      { label: 'Avg time', num: true, cell: (r) => fmt.ms(r.avg_ms) },
+      { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
+      { label: 'Errors', num: true, cell: (r) => fmt.pct(pct(r.errs, r.reqs)) },
+    ], data.paths, { empty: 'No paths recorded in this period. They are reported by clients recent enough to do so, from the day they were upgraded.' });
   }
 
   // ------------------------------------------------------------ findings --

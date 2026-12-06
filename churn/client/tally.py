@@ -123,12 +123,15 @@ class Tally:
         self.agents: dict[tuple, int] = {}    # (ua, hints, platform, mobile) -> index
         self.origins: dict[tuple, list] = {}  # (site, ip, agent index, flags) -> counters
         self.uris: dict[tuple, list] = {}     # (site, uri) -> [requests, bytes, dur, errors]
+        self.paths: dict[tuple, list] = {}    # (site, ip, agent index, uri) -> the same four
+        self.path_names: dict[str, int] = {}  # uri -> index, so a path is only sent once
         self.hosts: dict[str, int] = {}
         self.countries: dict[tuple, int] = {}
         self.lines = 0
         self.dropped_origins = 0
+        self.dropped_paths = 0
 
-    def add(self, entry: dict, stamp: float, max_origins: int) -> None:
+    def add(self, entry: dict, stamp: float, max_origins: int, max_paths: int = 0) -> None:
         # The site is the virtual host's own name and nothing else. The Host header
         # ("vhost") is whatever the visitor chose to send, so it must never stand in
         # for it: every scanner that asks for a made-up host would become a site.
@@ -207,6 +210,24 @@ class Tally:
             urow[2] += duration
             urow[3] += is_4xx or is_5xx
 
+        # Who asked for what. This is what lets the dashboard show the paths of one
+        # address or one user agent. It is the largest list in a packet, so it has a
+        # limit of its own; what does not fit is still in every other count.
+        if max_paths > 0 and ip:
+            pkey = (site_name, ip, agent, uri)
+            prow = self.paths.get(pkey)
+            if prow is None:
+                if len(self.paths) >= max_paths:
+                    self.dropped_paths += 1
+                else:
+                    self.path_names.setdefault(uri, len(self.path_names))
+                    prow = self.paths[pkey] = [0, 0, 0, 0]
+            if prow is not None:
+                prow[0] += 1
+                prow[1] += nbytes
+                prow[2] += duration
+                prow[3] += is_4xx or is_5xx
+
         host = str(entry.get("vhost") or "")[:120].lower()
         if host and (host in self.hosts or len(self.hosts) < 5000):
             self.hosts[host] = self.hosts.get(host, 0) + 1
@@ -247,9 +268,12 @@ class Tally:
             "agents": agents,
             "origins": [[index[s], ip, a, f, *row] for (s, ip, a, f), row in self.origins.items()],
             "uris": [[index[s], u, *row] for (s, u), row in uris[: int(limits.max_uris_per_packet)]],
+            "path_names": list(self.path_names),
+            "paths": [[index[s], ip, a, self.path_names[u], *row] for (s, ip, a, u), row in self.paths.items()],
             "hosts": dict(hosts[: int(limits.max_hosts_per_packet)]),
             "cc": [[index[s], c, n] for (s, c), n in self.countries.items()],
-            "stats": {"lines": self.lines, "dropped_origins": self.dropped_origins},
+            "stats": {"lines": self.lines, "dropped_origins": self.dropped_origins,
+                      "dropped_paths": self.dropped_paths},
         }
         if system is not None:
             packet["system"] = system
@@ -268,6 +292,7 @@ class Aggregator:
     def __init__(self, cfg):
         self.interval = int(cfg.interval)
         self.max_origins = int(cfg.limits.max_origins_per_packet)
+        self.max_paths = int(cfg.limits.max_paths_per_packet)
         self.ignore = [str(s).lower() for s in (cfg.logs.ignore_uris or []) if s]
         self.lock = threading.Lock()
         self.live = Tally(0, self.interval, "live")
@@ -305,13 +330,13 @@ class Aggregator:
                                 'site "%s"; add %%v to the log format to file them under their virtual host.',
                                 path, NO_SERVERNAME)
                 if stamp >= fresh_after:
-                    self.live.add(entry, stamp, self.max_origins)
+                    self.live.add(entry, stamp, self.max_origins, self.max_paths)
                 else:
                     minute = int(stamp) // LATE_SPAN * LATE_SPAN
                     tally = self.late.get(minute)
                     if tally is None:
                         tally = self.late[minute] = Tally(minute, LATE_SPAN, "late")
-                    tally.add(entry, stamp, self.max_origins)
+                    tally.add(entry, stamp, self.max_origins, self.max_paths)
 
     def take_live(self, start: int) -> Tally:
         """Hands over the current interval's tally and starts a new one."""

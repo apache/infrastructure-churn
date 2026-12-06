@@ -263,6 +263,11 @@ def distinct_estimate(mask: int) -> tuple[int, bool]:
     return int(round(-SKETCH_BITS * math.log(zeros / SKETCH_BITS))), False
 
 
+def key_of(text: str) -> str:
+    """The form a user agent string is stored and looked up in: its first 300 characters."""
+    return text[:300] if len(text) > 300 else text
+
+
 class UAClassifier:
     """Classifies (User-Agent, Sec-CH-UA, HTTPS) combinations; results are cached."""
 
@@ -299,7 +304,7 @@ class UAClassifier:
             return hit
         if len(self._cache) >= self.CACHE_MAX:
             self._cache.clear()
-        ua_key = ua[:300] if len(ua) > 300 else ua
+        ua_key = key_of(ua)
         family, agent, kind, reason, nets = self._classify(ua_key, hints, secure, platform, mobile)
         bit = zlib.crc32(ua_key.encode("utf-8", "replace")) % SKETCH_BITS
         hit = (ua_key, family, agent or family, kind, reason, nets, 1 << bit)

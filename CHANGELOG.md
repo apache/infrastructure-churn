@@ -83,7 +83,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 
 - `tools/genlog.py` writes realistic access logs for trying Churn out, including a
   flooding address and a group of clients with faked user agents.
-- A pytest suite (100 tests) covering signing, log following, tallying, the path from
+- A pytest suite (105 tests) covering signing, log following, tallying, the path from
   a log line to a dashboard query, detection, the registry, the client's restart
   behaviour and the web layer's access rules. It uses no network.
 - Fixed while writing the tests: a complete log line longer than `max_line_bytes`
@@ -174,3 +174,13 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   user agent, and no errors or processing time per user agent.
 - New API routes behind the same root-only login: `/api/focus`, and a `focus`
   parameter on `/api/origins`.
+- A filtered page also lists the paths that were asked for, with requests,
+  processing time, traffic and errors per path, for an origin and for a user agent
+  alike. For this the client reports which address asked for which path with which
+  user agent (new packet fields `paths` and `path_names`, new client setting
+  `limits.max_paths_per_packet`, 5000; 0 switches it off), and the server keeps the
+  busiest of those per period (`tables.keep_paths_per_bucket` 500,
+  `tables.keep_paths_per_day` 5000) plus the most requested path of every listed
+  address. The clients on the web servers have to be upgraded for the list to fill;
+  an older client keeps working and its machines show an empty list. Packets get
+  larger, and so does each machine's data file.
