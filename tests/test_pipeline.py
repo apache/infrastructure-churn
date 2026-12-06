@@ -301,6 +301,191 @@ def test_addresses_can_be_grouped_into_small_blocks(client_cfg, ipdata, db):
     assert [row["block"] for row in by_errors["rows"]] == ["192.0.2.0/24"]
 
 
+PYTHON = "python-requests/2.32.3"
+
+
+def zoom(clients, ipdata, now, focus, site=""):
+    """What the dashboard shows when it is zoomed in on one origin or user agent."""
+    if isinstance(clients, str):
+        clients = [("id1", "web1", clients)]
+    return queries.focus_activity(clients, site, "1h", now, queries.parse_focus(focus), 25, ipdata)
+
+
+def zoom_list(path, ipdata, now, focus, level="ips", site=""):
+    paths = path if isinstance(path, list) else [path]
+    return queries.origins(paths, site, "1h", now, level, "reqs", True, 25, ipdata, queries.parse_focus(focus))
+
+
+def test_zooming_in_on_an_origin_shows_only_what_it_did(client_cfg, ipdata, db):
+    s, path = db
+    now = time.time()
+    script, reader, faker = "192.0.2.10", "192.0.2.77", "203.0.113.7"
+    lines = (
+        [log_line(now - 1, ip=script, size=100) for _ in range(40)]
+        + [log_line(now - 1, ip=script, agent=PYTHON, status=404, site="other.example.org") for _ in range(5)]
+        + [browser_line(now - 1, reader, size=5000) for _ in range(10)]
+        + [log_line(now - 1, ip=faker, agent=GOOGLEBOT) for _ in range(12)]
+    )
+    store_lines(s, client_cfg, lines, now)
+
+    one = zoom(path, ipdata, now, f"ip:{script}")
+    assert (one["totals"]["reqs"], one["totals"]["e4"], one["totals"]["tool"]) == (45, 5, 45)
+    assert one["all"]["reqs"] == 67                      # what it is a share of
+    assert one["about"] == {"prefix": "192.0.2.0/24", "block": "192.0.2.0/24", "known": "",
+                            "asn": 64500, "as_name": "EXAMPLE-ONE"}
+    # Over time, in the 10-minute steps the tallies are kept in.
+    assert one["step"] == 600 and len(one["t"]) == len(one["series"]["rpm"]) and sum(one["series"]["reqs"]) == 45
+    # Which user agents it sent, and where.
+    assert [(row["ua"], row["verdict"], row["reqs"], row["e4"]) for row in one["agents"]] == [
+        ("curl/8.5.0", "tool", 40, 0), (PYTHON, "tool", 5, 5)]
+    assert [(row["site"], row["reqs"]) for row in one["sites"]] == [("www.example.org", 40), ("other.example.org", 5)]
+    # The Site menu narrows it further.
+    assert zoom(path, ipdata, now, f"ip:{script}", site="other.example.org")["totals"]["reqs"] == 5
+
+    # One level up: the prefix both addresses are in, and the addresses it is made of.
+    prefix = zoom(path, ipdata, now, "prefix:192.0.2.0/24")
+    assert (prefix["totals"]["reqs"], prefix["totals"]["browser"], prefix["about"]["asn"]) == (55, 10, 64500)
+    assert {row["ua"] for row in prefix["agents"]} == {"curl/8.5.0", PYTHON, CHROME}
+    members = zoom_list(path, ipdata, now, "prefix:192.0.2.0/24")
+    assert [(row["ip"], row["reqs"]) for row in members["rows"]] == [(script, 45), (reader, 10)]
+    assert members["total"]["reqs"] == 55                # shares are of the prefix, not of everything
+    assert [row["prefix"] for row in zoom_list(path, ipdata, now, "asn:64500", "prefixes")["rows"]] == ["192.0.2.0/24"]
+    assert zoom(path, ipdata, now, "asn:64500")["totals"]["reqs"] == 55
+    assert zoom(path, ipdata, now, "block:192.0.2.0/24")["totals"]["reqs"] == 55
+    # A single address has no list of networks to show.
+    assert zoom_list(path, ipdata, now, f"ip:{script}", "asns")["rows"] == []
+    # Something that never sent a request is simply empty.
+    nobody = zoom(path, ipdata, now, "ip:198.51.100.200")
+    assert nobody["totals"] is None and nobody["agents"] == [] and sum(nobody["series"]["reqs"]) == 0
+
+
+def test_zooming_in_on_a_user_agent_shows_who_sends_it(client_cfg, ipdata, db):
+    s, path = db
+    now = time.time()
+    lines = (
+        [log_line(now - 1, ip="203.0.113.7", agent=GOOGLEBOT, status=404) for _ in range(12)]
+        + [log_line(now - 1, ip="203.0.113.8", agent=GOOGLEBOT) for _ in range(4)]
+        + [log_line(now - 1, ip="192.0.2.10", agent=GOOGLEBOT) for _ in range(2)]
+        + [log_line(now - 1, ip="192.0.2.10") for _ in range(30)]
+        + [log_line(now - 1, ip="198.51.100.5", agent=PYTHON) for _ in range(3)]
+    )
+    store_lines(s, client_cfg, lines, now)
+
+    one = zoom(path, ipdata, now, "ua:" + GOOGLEBOT)
+    # None of these networks is Google's, so every one of its requests counts as faked.
+    assert (one["totals"]["reqs"], one["totals"]["fake"], one["totals"]["e4"], one["totals"]["score"]) == (18, 18, 12, -1.0)
+    assert [(row["ua"], row["verdict"], row["reqs"]) for row in one["agents"]] == [(GOOGLEBOT, "fake", 18)]
+    assert one["agents"][0]["reason"] and one["about"]["agent"] == one["agents"][0]["agent"]
+    senders = zoom_list(path, ipdata, now, "ua:" + GOOGLEBOT)
+    assert [(row["ip"], row["reqs"], row["fake"], row["e4"]) for row in senders["rows"]] == [
+        ("203.0.113.7", 12, 12, 12), ("203.0.113.8", 4, 4, 0), ("192.0.2.10", 2, 2, 0)]
+    assert senders["total"]["reqs"] == 18
+    networks = zoom_list(path, ipdata, now, "ua:" + GOOGLEBOT, "asns")["rows"]
+    assert [(row["asn"], row["reqs"], row["prefixes"], row["ips"]) for row in networks] == [(64502, 16, 1, 2), (64500, 2, 1, 1)]
+    assert [row["block"] for row in zoom_list(path, ipdata, now, "ua:" + GOOGLEBOT, "blocks")["rows"]] == [
+        "203.0.113.0/24", "192.0.2.0/24"]
+
+    # By what Churn reads a string as, instead of by the exact string: the two tools
+    # in these logs, each with the address that used it.
+    names = {row["agent"] for row in queries.tables([path], "", "1h", now, 25)["agents"] if row["verdict"] == "tool"}
+    assert len(names) == 2
+    for name in names:
+        curl = zoom(path, ipdata, now, "agent:" + name)
+        (sender,) = zoom_list(path, ipdata, now, "agent:" + name)["rows"]
+        assert curl["totals"]["reqs"] == sender["reqs"] == curl["agents"][0]["reqs"]
+        assert sender["ip"] == ("192.0.2.10" if curl["totals"]["reqs"] == 30 else "198.51.100.5")
+
+
+def test_zooming_in_across_machines_says_which_machines_saw_it(tmp_path, client_cfg, server_cfg, ipdata, db):
+    first, path_one = db
+    path_two = str(tmp_path / "second.sqlite")
+    second = store.ClientStore(path_two, server_cfg, ipdata, useragents.UAClassifier())
+    now = time.time()
+    try:
+        store_lines(first, client_cfg, [log_line(now - 1, ip="192.0.2.10") for _ in range(6)]
+                    + [log_line(now - 1, ip="198.51.100.5") for _ in range(9)], now)
+        store_lines(second, client_cfg, [log_line(now - 1, ip="192.0.2.10", agent=PYTHON, status=500)
+                                         for _ in range(20)], now)
+    finally:
+        second.close()
+    clients = [("id1", "web1", path_one), ("id2", "web2", path_two), ("id3", "gone", str(tmp_path / "none.sqlite"))]
+
+    one = zoom(clients, ipdata, now, "ip:192.0.2.10")
+    assert (one["totals"]["reqs"], one["totals"]["e5"], one["all"]["reqs"]) == (26, 20, 35)
+    assert [(row["name"], row["reqs"]) for row in one["machines"]] == [("web2", 20), ("web1", 6)]
+    assert [(row["ua"], row["reqs"]) for row in one["agents"]] == [(PYTHON, 20), ("curl/8.5.0", 6)]
+    senders = zoom_list([path_one, path_two], ipdata, now, "ua:curl/8.5.0")
+    assert [(row["ip"], row["reqs"]) for row in senders["rows"]] == [("198.51.100.5", 9), ("192.0.2.10", 6)]
+
+
+def test_a_closed_period_keeps_its_busiest_pairs_and_some_of_everything_listed(client_cfg, server_cfg, ipdata, db):
+    s, path = db
+    server_cfg.tables.keep_pairs_per_bucket = 4
+    server_cfg.tables.keep_agents_per_site = 6
+    now = time.time()
+    then = (int(now) // 600 - 3) * 600 + 30          # well inside a 10-minute period that is over
+    # One address that tries twelve user agents, 1 to 12 requests with each, and five
+    # addresses that stick to one user agent and use it more often.
+    lines = [log_line(then, ip="192.0.2.10", agent=f"probe/{i}.0") for i in range(12) for _ in range(i + 1)]
+    for n in range(5):
+        lines += [log_line(then, ip=f"198.51.100.{n + 1}", agent=f"fetcher/{n}.0") for _ in range(20)]
+    for seq, packet in enumerate(packets_from(client_cfg, lines, force_late=True), 1):
+        s.ingest(packet, seq, now)
+    s.flush()
+    count = "SELECT COUNT(*) FROM pair_stats WHERE res=0"
+    assert s.conn.execute(count).fetchone()[0] == 17
+    s.maintain(now)
+    # Four pairs for being the busiest, the fifth fetcher because its address is still
+    # in the address list, and of the prober's twelve the three it used most.
+    kept = s.conn.execute("SELECT ip, COUNT(*), SUM(reqs) FROM pair_stats WHERE res=0 GROUP BY ip ORDER BY ip").fetchall()
+    assert kept == [("192.0.2.10", 3, 12 + 11 + 10)] + [(f"198.51.100.{n + 1}", 1, 20) for n in range(5)]
+    # The address list still knows all it did; only the detail is trimmed.
+    one = zoom(path, ipdata, now, "ip:192.0.2.10")
+    assert one["totals"]["reqs"] == 78
+    assert [(row["ua"], row["reqs"]) for row in one["agents"]] == [("probe/11.0", 12), ("probe/10.0", 11), ("probe/9.0", 10)]
+
+
+def test_a_database_from_before_pairs_is_brought_up_to_date(tmp_path, client_cfg, server_cfg, ipdata):
+    import sqlite3
+    path = str(tmp_path / "old.sqlite")
+    old = sqlite3.connect(path)
+    old.execute("""CREATE TABLE ua_stats (
+        res INTEGER NOT NULL, bucket INTEGER NOT NULL, site TEXT NOT NULL, ua TEXT NOT NULL,
+        verdict INTEGER NOT NULL, reason INTEGER NOT NULL, family TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
+        reqs INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (res, bucket, site, ua, verdict, reason))""")
+    now = time.time()
+    old.execute("INSERT INTO ua_stats VALUES (0, ?, 'www.example.org', 'curl/8.5.0', 2, -1, 'curl', 'curl 8.5', 7, 700)",
+                (int(now) // 600 * 600,))
+    old.commit()
+    old.close()
+    # Until its machine sends something, the old file is read as it is: no pairs yet.
+    assert zoom_list(path, ipdata, now, "ua:curl/8.5.0")["rows"] == []
+    assert zoom(path, ipdata, now, "ua:curl/8.5.0")["totals"] is None
+
+    s = store.ClientStore(path, server_cfg, ipdata, useragents.UAClassifier())
+    try:
+        store_lines(s, client_cfg, [log_line(now - 1, status=404) for _ in range(3)], now)
+    finally:
+        s.close()
+    one = zoom(path, ipdata, now, "ua:curl/8.5.0")
+    assert (one["totals"]["reqs"], one["totals"]["e4"]) == (10, 3)       # the old 7 and the new 3
+    assert [(row["ip"], row["reqs"]) for row in zoom_list(path, ipdata, now, "ua:curl/8.5.0")["rows"]] == [("192.0.2.10", 3)]
+
+
+@pytest.mark.parametrize("text", ["asn:64500", "asn:0", "prefix:192.0.2.0/24", "block:2001:db8:0:1200::/56",
+                                  "ip:192.0.2.10", "ua:", "ua:curl/8.5.0", "agent:Chrome 120", "prefix:invalid"])
+def test_a_filter_is_a_kind_and_a_key(text):
+    assert queries.parse_focus(text).text == text
+
+
+@pytest.mark.parametrize("text", ["192.0.2.10", "city:Paris", "asn:google", "asn:99999999999", "prefix:somewhere",
+                                  "block:192.0.2.0/99", "ip:", "ip:" + "1" * 65, "agent:", "ua:" + "x" * 301])
+def test_anything_else_is_not_a_filter(text):
+    with pytest.raises(ValueError):
+        queries.parse_focus(text)
+
+
 def test_across_machines_an_origin_is_judged_on_everything_it_did(tmp_path, client_cfg, server_cfg, ipdata, db):
     one, path_one = db
     path_two = str(tmp_path / "two.sqlite")

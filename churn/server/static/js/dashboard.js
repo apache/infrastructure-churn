@@ -35,7 +35,16 @@
   const ORIGIN_CARDS = {
     fleet: { asns: 'fleetAsns', prefixes: 'fleetPrefixes', ips: 'fleetIps' },
     machine: { asns: 'asns', prefixes: 'prefixes', ips: 'ips' },
+    focus: { asns: 'focusAsns', prefixes: 'focusPrefixes', ips: 'focusIps' },
   };
+  // The filter on one origin or user agent ("focus"): what each kind is called, and
+  // which of the origin lists have something to say about it. A network has prefixes
+  // and addresses, a prefix or a block has addresses, an address has none of them,
+  // and a user agent has all three: they say who sends it.
+  const FOCUS_KIND = { asn: 'Network', prefix: 'Prefix', block: 'Block', ip: 'Address', agent: 'User agent', ua: 'User agent string' };
+  const FOCUS_LISTS = { asn: ['prefixes', 'ips'], prefix: ['ips'], block: ['ips'], ip: [],
+                        agent: ['asns', 'prefixes', 'ips'], ua: ['asns', 'prefixes', 'ips'] };
+  const isAgentFocus = (f) => !!f && (f.kind === 'agent' || f.kind === 'ua');
   const LARGEST_FIRST = { reqs: true, bytes: true, errors: true, types: false };
   const TYPES_SORT_TITLE = 'Sort by client types. Every origin gets a score: +1 for each browser request, ' +
     '0 for a tool, −0.5 for a bot, −1 for a faked user agent, divided by its number of requests.';
@@ -51,10 +60,11 @@
 
   const state = {
     view: 'fleet', client: 'all', site: '', range: '1h',
+    focus: null,         // { kind, key } while the page is narrowed to one origin or user agent
     overview: null, findingsState: 'active',
     loaded: {},          // what was last fetched and when, to decide what is due
     tables: null,
-    origins: { fleet: originState(), machine: originState() },
+    origins: { fleet: originState(), machine: originState(), focus: originState() },
     shareBy: 'reqs',     // the share bar of client types: by 'reqs' or by 'bytes'
   };
   const C = {};          // charts, by name
@@ -93,6 +103,36 @@
   }
   const pct = (part, whole) => (whole > 0 ? (100 * part) / whole : 0);
   const last = (arr) => { for (let i = (arr || []).length - 1; i >= 0; i--) if (arr[i] != null) return arr[i]; return null; };
+
+  // ---- the filter on one origin or user agent
+  const focusText = () => (state.focus ? `${state.focus.kind}:${state.focus.key}` : '');
+  // The filter applies to the two views that show traffic; the others ignore it.
+  const focusOn = () => !!state.focus && (state.view === 'fleet' || (state.view === 'machine' && state.client !== 'all'));
+  const focusWho = () => (state.view === 'fleet' ? 'client=all' : `client=${state.client}&site=${encodeURIComponent(state.site)}`);
+  function focusLabel(f) {
+    if (f.kind === 'asn') return +f.key > 0 ? 'AS' + f.key : +f.key < 0 ? 'private and local addresses' : 'unrouted addresses';
+    return f.key === '' ? '(empty)' : String(f.key);
+  }
+  function glass() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('aria-hidden', 'true');
+    const ring = document.createElementNS(ns, 'circle');
+    for (const [k, v] of [['cx', 6.5], ['cy', 6.5], ['r', 4.5]]) ring.setAttribute(k, v);
+    const handle = document.createElementNS(ns, 'path');
+    handle.setAttribute('d', 'M10 10l4.5 4.5');
+    svg.append(ring, handle);
+    return svg;
+  }
+  /* The looking glass: narrows the page to this one origin or user agent. "more"
+     carries anything else that has to change with it, such as the machine. */
+  function zoomButton(kind, key, more) {
+    const focus = { kind, key: key == null ? '' : String(key) };
+    const what = `${FOCUS_KIND[kind].toLowerCase()} ${focusLabel(focus)}`;
+    return h('button', { type: 'button', class: 'zoom', title: `Show only ${what}`, 'aria-label': `Show only ${what}`,
+      onclick: (e) => { e.stopPropagation(); go(Object.assign({ focus }, more || {})); window.scrollTo(0, 0); } }, glass());
+  }
 
   function showError(message) {
     const banner = $('error-banner');
@@ -229,10 +269,10 @@
       if (again) again.focus();
     }
   }
-  function keyCell(main, sub, share, tag) {
+  function keyCell(main, sub, share, tag, zoom) {
     const bar = h('span', { class: 'share' });
     bar.style.width = Math.max(1, Math.min(100, share || 0)) + '%';
-    return [h('span', { class: 'k', title: main }, main, tag ? [' ', h('span', { class: 'pill notice', text: tag })] : null),
+    return [h('span', { class: 'k', title: main }, zoom || null, main, tag ? [' ', h('span', { class: 'pill notice', text: tag })] : null),
             sub ? h('span', { class: 'sub', title: sub, text: sub }) : null, bar];
   }
   function mixBar(row) {
@@ -264,8 +304,9 @@
     const subEl = h('span', { class: 'card-sub', text: sub || '' });
     const head = h('header', { class: 'card-head' }, h('h3', { text: title }), subEl, extra || null);
     const wrap = h('div', { class: 'table-wrap' });
-    parent.append(h('article', { class: 'card' + (wide ? ' wide' : '') }, head, wrap));
-    cards[name] = { wrap, sub: subEl };
+    const root = h('article', { class: 'card' + (wide ? ' wide' : '') }, head, wrap);
+    parent.append(root);
+    cards[name] = { root, wrap, sub: subEl, title: head.firstChild };
     return wrap;
   }
   function seg(options, current, onPick) {
@@ -345,6 +386,11 @@
     if (params.get('client')) state.client = params.get('client');
     state.site = params.get('site') || '';
     if (RANGE_LABEL[params.get('range')]) state.range = params.get('range');
+    const focus = params.get('focus') || '';
+    const colon = focus.indexOf(':');
+    const kind = focus.slice(0, colon);
+    const wanted = colon > 0 && FOCUS_KIND[kind] ? { kind, key: focus.slice(colon + 1) } : null;
+    if (focusText() !== (wanted ? `${wanted.kind}:${wanted.key}` : '')) setFocus(wanted);
     if (state.view === 'machine' && state.client === 'all' && state.overview && state.overview.clients.length === 1) {
       state.client = state.overview.clients[0].id;
     }
@@ -354,10 +400,23 @@
     if (state.client !== 'all') params.set('client', state.client);
     if (state.site) params.set('site', state.site);
     params.set('range', state.range);
+    if (state.focus) params.set('focus', focusText());
     const next = '#' + params.toString();
     if (location.hash !== next) history.replaceState(null, '', next);
   }
+  function setFocus(focus) {
+    state.focus = focus;
+    // What was on screen belongs to the previous filter.
+    state.focusData = null;
+    state.origins.focus.data = {};
+  }
   function go(changes) {
+    if ('focus' in changes) {
+      const next = changes.focus;
+      if ((next ? `${next.kind}:${next.key}` : '') !== focusText()) setFocus(next);
+      changes = Object.assign({}, changes);
+      delete changes.focus;
+    }
     Object.assign(state, changes);
     if (state.view === 'machine' && state.client === 'all') {
       const clients = (state.overview && state.overview.clients) || [];
@@ -376,9 +435,21 @@
     $('pick-client').value = state.client;
     $('pick-site-wrap').hidden = !(state.view === 'machine' && state.client !== 'all');
     const client = clientInfo(state.client);
-    $('context').textContent = state.view === 'machine' && client
+    const zoomed = focusOn();
+    $('context').textContent = (state.view === 'machine' && client
       ? client.name + (state.site ? ' · ' + state.site : '')
-      : { fleet: 'Fleet overview', machine: 'Machine', findings: 'Findings', clients: 'Clients', pending: 'Pending approvals' }[state.view];
+      : { fleet: 'Fleet overview', machine: 'Machine', findings: 'Findings', clients: 'Clients', pending: 'Pending approvals' }[state.view])
+      + (zoomed ? ' · ' + focusLabel(state.focus) : '');
+    // While a filter is set, its view stands in for the Fleet or Machine view.
+    $('focus-chip').hidden = !zoomed;
+    $('focus-view').hidden = !zoomed;
+    if (zoomed) {
+      $('view-' + state.view).hidden = true;
+      $('focus-chip-kind').textContent = FOCUS_KIND[state.focus.kind];
+      $('focus-chip-text').textContent = focusLabel(state.focus);
+      $('focus-chip').title = `Showing only ${FOCUS_KIND[state.focus.kind].toLowerCase()} ${focusLabel(state.focus)}`;
+      renderFocusHead();
+    }
     document.title = 'Churn · ' + $('context').textContent;
     $('machine-empty').hidden = !(state.view === 'machine' && state.client === 'all');
     $('machine-body').hidden = state.client === 'all';
@@ -534,7 +605,8 @@
     buildFleet();
     const [data] = await Promise.all([api(`api/tables?client=all&range=${state.range}`), loadOrigins('fleet')]);
     $('fleet-tables-note').textContent = `Added up over every machine, for ${RANGE_LABEL[state.range]} (counted from ${when(data.since)}). ` +
-      'Click the heading of Requests, Traffic, Errors or Client types to put a list in that order, and once more to turn it around.';
+      'Click the heading of Requests, Traffic, Errors or Client types to put a list in that order, and once more to turn it around. ' +
+      'The looking glass in front of a name shows that one origin or user agent only.';
     renderAgents(cards.fleetAgents.wrap, data);
   }
 
@@ -554,8 +626,10 @@
   async function loadOrigin(scope, table) {
     const o = state.origins[scope];
     const sort = o.sort[table];
-    const level = table === 'ips' ? o.level : table;
-    const who = scope === 'fleet' ? 'client=all' : `client=${state.client}&site=${encodeURIComponent(state.site)}`;
+    // The addresses of one block are not grouped into blocks again.
+    const level = table !== 'ips' ? table : scope === 'focus' && state.focus.kind === 'block' ? 'ips' : o.level;
+    let who = scope === 'fleet' ? 'client=all' : `client=${state.client}&site=${encodeURIComponent(state.site)}`;
+    if (scope === 'focus') who = `${focusWho()}&focus=${encodeURIComponent(focusText())}`;
     const ticket = (o.ticket[table] = (o.ticket[table] || 0) + 1);
     const data = await api(`api/origins?${who}&range=${state.range}&level=${level}&sort=${sort.by}&order=${sort.desc ? 'desc' : 'asc'}`);
     if (o.ticket[table] !== ticket) return;     // something else has been asked for since
@@ -563,7 +637,8 @@
     renderOrigin(scope, table);
   }
   function loadOrigins(scope) {
-    return Promise.all(ORIGIN_TABLES.map((table) => loadOrigin(scope, table)));
+    const tables = scope === 'focus' ? FOCUS_LISTS[state.focus.kind] : ORIGIN_TABLES;
+    return Promise.all(tables.map((table) => loadOrigin(scope, table)));
   }
   /* After a click: dim the list until its new answer is there. */
   function reloadOrigin(scope, table) {
@@ -582,6 +657,7 @@
     const data = state.origins[scope].data[table];
     const card = cards[ORIGIN_CARDS[scope][table]];
     if (!data || !card) return;
+    if (scope === 'focus' && data.focus !== focusText()) return;      // an answer for an earlier filter
     card.wrap.classList.remove('busy');
     // The thin bar under each name: the origin's share of everything in the period,
     // in bytes when the list is in order of traffic and in requests otherwise.
@@ -598,18 +674,18 @@
     };
     const columns = {
       asns: [
-        { label: 'Network', cls: 'key', cell: (r) => keyCell(r.as_name, r.asn > 0 ? 'AS' + r.asn : '', share(r)) },
+        { label: 'Network', cls: 'key', cell: (r) => keyCell(r.as_name, r.asn > 0 ? 'AS' + r.asn : '', share(r), null, zoomButton('asn', r.asn)) },
         col.reqs, col.bytes, { label: 'Prefixes', num: true, cell: (r) => fmt.compact(r.prefixes) }, col.errors, col.types],
       prefixes: [
-        { label: 'Prefix', cls: 'key', cell: (r) => keyCell(r.prefix, network(r), share(r)) },
+        { label: 'Prefix', cls: 'key', cell: (r) => keyCell(r.prefix, network(r), share(r), null, zoomButton('prefix', r.prefix)) },
         col.reqs, col.bytes, { label: 'Addresses', num: true, cell: (r) => fmt.compact(r.ips) }, col.errors, col.types],
       ips: [
-        { label: 'Address', cls: 'key', cell: (r) => keyCell(r.ip, (r.known ? r.known + ' · ' : '') + network(r), share(r)) },
+        { label: 'Address', cls: 'key', cell: (r) => keyCell(r.ip, (r.known ? r.known + ' · ' : '') + network(r), share(r), null, zoomButton('ip', r.ip)) },
         col.reqs, col.bytes, col.errors, { label: 'Avg time', num: true, cell: (r) => fmt.ms(r.avg_ms) }, col.agents, col.fake, col.types],
       blocks: [
-        { label: 'Block', cls: 'key', cell: (r) => keyCell(r.block, network(r), share(r)) },
+        { label: 'Block', cls: 'key', cell: (r) => keyCell(r.block, network(r), share(r), null, zoomButton('block', r.block)) },
         col.reqs, col.bytes, col.errors, { label: 'Addresses', num: true, cell: (r) => fmt.compact(r.ips) }, col.agents, col.fake, col.types],
-    }[data.level];
+    }[data.level].filter((c) => !(c === col.agents && scope === 'focus' && isAgentFocus(state.focus)));
     renderTable(card.wrap, columns, data.rows, {
       cls: 'origins', sort: { by: data.sort, desc: data.order === 'desc' }, onSort: (by) => sortOrigin(scope, table, by),
       empty: data.min_requests ? `No origin with ${data.min_requests} requests or more in this period` : 'Nothing to show yet',
@@ -620,7 +696,7 @@
   function renderAgents(target, data) {
     const total = Object.values(data.verdicts || {}).reduce((acc, v) => acc + v.reqs, 0) || 1;
     renderTable(target, [
-      { label: 'User agent', cls: 'key', cell: (r) => keyCell(r.agent, KIND_LABEL[r.verdict], pct(r.reqs, total)) },
+      { label: 'User agent', cls: 'key', cell: (r) => keyCell(r.agent, KIND_LABEL[r.verdict], pct(r.reqs, total), null, zoomButton('agent', r.agent)) },
       { label: 'Kind', cell: (r) => h('span', { class: 'pill ' + (r.verdict === 'fake' ? 'critical' : r.verdict === 'browser' ? 'ok' : 'notice'), text: KIND_LABEL[r.verdict] }) },
       { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
       { label: 'Share', num: true, cell: (r) => fmt.pct(pct(r.reqs, total)) },
@@ -831,7 +907,7 @@
     renderAgents(cards.agents.wrap, data);
     const fakeTotal = (data.verdicts.fake || {}).reqs || 1;
     renderTable(cards.uaFake.wrap, [
-      { label: 'User agent', cls: 'key', cell: (r) => keyCell(r.ua || '(empty)', `${r.reason} · seen as ${r.agent}`, pct(r.reqs, fakeTotal)) },
+      { label: 'User agent', cls: 'key', cell: (r) => keyCell(r.ua || '(empty)', `${r.reason} · seen as ${r.agent}`, pct(r.reqs, fakeTotal), null, zoomButton('ua', r.ua)) },
       { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
       { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
     ], data.ua_fake, { empty: 'No faked user agents in this period' });
@@ -842,7 +918,7 @@
     ], data.reasons, { empty: 'Nothing was flagged in this period' });
     const total = Object.values(data.verdicts || {}).reduce((acc, x) => acc + x.reqs, 0) || 1;
     renderTable(cards.uaStrings.wrap, [
-      { label: 'User agent', cls: 'key', cell: (r) => keyCell(r.ua || '(empty)', KIND_LABEL[r.verdict] + (r.reason ? ' · ' + r.reason : ''), pct(r.reqs, total)) },
+      { label: 'User agent', cls: 'key', cell: (r) => keyCell(r.ua || '(empty)', KIND_LABEL[r.verdict] + (r.reason ? ' · ' + r.reason : ''), pct(r.reqs, total), null, zoomButton('ua', r.ua)) },
       { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
       { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
     ], data.ua_strings);
@@ -883,14 +959,165 @@
     if (!data.findings.length) return;
     data.findings.sort(bySeverity);
     const items = data.findings.slice(0, 8).map((f) => h('li', {},
-      h('span', { class: 'pill ' + f.severity, text: f.severity }), ' ',
+      h('span', { class: 'pill ' + f.severity, text: f.severity }), ' ', findingZoom(f),
       h('strong', { text: f.key }), ` (${f.details.as_name}): `, f.details.rules.map((r) => r.text).join('; ')));
     const more = data.findings.length > 8 ? h('li', {}, h('a', { href: '#findings', text: `and ${data.findings.length - 8} more` })) : null;
     strip.replaceChildren(h('h3', { text: `${data.findings.length} active finding${data.findings.length === 1 ? '' : 's'} on this machine` }),
       h('ul', {}, items, more));
   }
 
+  // ---------------------------------------------- one origin or user agent --
+  /* What the page shows while a filter is set: what that one origin or user agent
+     did, on the selected machine or across all of them. It is drawn from the top
+     lists, not from the data behind the other charts, so it comes in their steps:
+     10 minutes, or whole days for the two long periods. */
+  let focusTiles = null;
+  const FOCUS_CHARTS = ['focusReqs', 'focusKinds', 'focusErrors', 'focusTraffic', 'focusTime'];
+  function renderFocusHead() {
+    const f = state.focus;
+    $('focus-title').replaceChildren(h('span', { class: 'kind', text: FOCUS_KIND[f.kind] + ' ' }),
+      h('span', { class: 'mono', text: focusLabel(f) }));
+  }
+  function buildFocus() {
+    if (focusTiles) return;
+    const row = $('focus-tiles');
+    focusTiles = {
+      reqs: tile(row, 'reqs', 'Requests', true),
+      bytes: tile(row, 'bytes', 'Traffic sent'),
+      errors: tile(row, 'errors', 'Error responses'),
+      time: tile(row, 'time', 'Average processing time'),
+      fake: tile(row, 'fake', 'Faked user agents'),
+      places: tile(row, 'places', 'Seen on'),
+    };
+    const charts = $('focus-charts');
+    timeChart(charts, 'focusReqs', 'Requests per minute', '', { format: fmt.compact, legend: false, series: [
+      { key: 'rpm', label: 'Requests', color: 'series-1' }] });
+    timeChart(charts, 'focusKinds', 'Requests by client type', 'per minute', { stacked: true, format: fmt.compact, showTotal: true, tipOrder: 'reverse',
+      series: KINDS.map((k) => ({ key: 'v_' + k.key, label: k.label, color: k.color })) });
+    timeChart(charts, 'focusErrors', 'Error responses', 'per minute', { format: fmt.compact, series: [
+      { key: 'e4pm', label: 'Client errors (4xx)', color: 'series-4' }, { key: 'e5pm', label: 'Server errors (5xx)', color: 'series-8' }] });
+    timeChart(charts, 'focusTraffic', 'Traffic sent', 'response bytes per second', { format: fmt.rate, bytes: true, legend: false, series: [
+      { key: 'bps', label: 'Sent', color: 'series-3' }] });
+    timeChart(charts, 'focusTime', 'Processing time', 'average per request', { format: fmt.ms, area: false, legend: false, series: [
+      { key: 'avg_ms', label: 'Average', color: 'series-1' }] });
+    kindLegend($('focus-origin-legend'));
+    buildOriginCards('focus', $('focus-origins'));
+    const tables = $('focus-tables');
+    tableCard(tables, 'focusAgents', 'User agents', '');
+    tableCard(tables, 'focusPlaces', 'Sites', '');
+  }
+  async function loadFocus() {
+    buildFocus();
+    const text = focusText();
+    const kind = state.focus.kind;
+    // Only the origin lists that have something to say about this kind of thing.
+    for (const table of ORIGIN_TABLES) cards[ORIGIN_CARDS.focus[table]].root.hidden = !FOCUS_LISTS[kind].includes(table);
+    $('focus-origin-section').hidden = !FOCUS_LISTS[kind].length;
+    cards.focusIps.root.querySelector('.seg').hidden = kind === 'block';
+    const [data] = await Promise.all([
+      api(`api/focus?${focusWho()}&range=${state.range}&focus=${encodeURIComponent(text)}`), loadOrigins('focus')]);
+    if (text !== focusText()) return;       // the filter was changed or cleared meanwhile
+    state.focusData = data;
+    renderFocus(data);
+  }
+  function renderFocus(data) {
+    const f = state.focus;
+    if (!f || !focusTiles || data.focus !== focusText()) return;
+    const fleet = state.view === 'fleet';
+    const client = clientInfo(state.client);
+    const about = data.about || {};
+    const agentKind = isAgentFocus(f);
+    const where = fleet ? 'across all machines' : `on ${client ? client.name : 'this machine'}` + (state.site ? `, site ${state.site}` : '');
+    const mono = (text) => h('span', { class: 'mono', text });
+    const network = () => [zoomButton('asn', about.asn), about.as_name + (about.asn > 0 ? ' · AS' + about.asn : '')];
+
+    // One line on what it is, with a looking glass on everything it belongs to.
+    const line = [];
+    if (f.kind === 'ip') {
+      line.push('In prefix ', zoomButton('prefix', about.prefix), mono(about.prefix), ' and block ',
+        zoomButton('block', about.block), mono(about.block), ', announced by ', ...network(), '. ');
+      if (about.known) line.push(`Known as ${about.known}. `);
+    } else if (f.kind === 'asn') {
+      line.push(about.as_name + '. ');
+    } else if (!agentKind && about.asn != null) {
+      line.push(f.kind === 'prefix' ? 'Announced by ' : 'In the network of ', ...network(), '. ');
+    } else if (f.kind === 'ua' && about.agent) {
+      line.push('Churn reads this string as ', zoomButton('agent', about.agent), mono(about.agent), '. ');
+    } else if (f.kind === 'agent') {
+      line.push('Every user agent string that Churn reads as this one. The strings themselves are in the list further down. ');
+    }
+    line.push(`Shown ${where}, for ${RANGE_LABEL[state.range]}.`);
+    $('focus-about').replaceChildren(...line);
+    $('focus-note').textContent =
+      `Counted in ${data.step >= 86400 ? 'whole days (UTC)' : '10-minute steps'} from ${when(data.since)}. ` +
+      'Churn keeps the busiest origins and user agents of every step, so something that was small at the time has gaps here. ' +
+      `Which address sent which user agent is kept for the busiest combinations only, so the ${agentKind ? 'origins' : 'user agents'} ` +
+      'listed below can add up to less than the total. Paths, status codes and countries are not recorded per origin or per user agent.';
+
+    const t = data.totals;
+    const places = fleet ? data.machines : data.sites;
+    if (!t) {
+      for (const one of Object.values(focusTiles)) setTile(one, '–', '');
+      setTile(focusTiles.reqs, '0', `nothing recorded ${where} in ${RANGE_LABEL[state.range]}`);
+    } else {
+      setTile(focusTiles.reqs, fmt.compact(t.reqs), `${fmt.pct(pct(t.reqs, data.all.reqs))} of all requests ${where}`);
+      setTile(focusTiles.bytes, fmt.bytes(t.bytes), `${fmt.pct(pct(t.bytes, data.all.bytes))} of all traffic`);
+      setTile(focusTiles.errors, fmt.pct(pct(t.e4 + t.e5, t.reqs)),
+        `${fmt.compact(t.e4)} client errors (4xx), ${fmt.compact(t.e5)} server errors (5xx)`);
+      setTile(focusTiles.time, fmt.ms(t.avg_ms), 'per request');
+      setTile(focusTiles.fake, fmt.pct(pct(t.fake, t.reqs)),
+        `${fmt.compact(t.fake)} requests; client type score ${t.score > 0 ? '+' : ''}${t.score.toFixed(2)}`.replace('-', '−'));
+      const noun = fleet ? 'machine' : 'site';
+      setTile(focusTiles.places, `${places.length} ${noun}${places.length === 1 ? '' : 's'}`,
+        places.length > 1 ? `most on ${fleet ? places[0].name : places[0].site}` : '');
+    }
+    focusTiles.errors.value.classList.toggle('delta-bad', !!t && pct(t.e4 + t.e5, t.reqs) > 50);
+
+    for (const name of FOCUS_CHARTS) setTime(name, data.t, data.series, data.from, data.to);
+    cards.focusReqs.sub.textContent = data.step >= 86400 ? 'averaged over each day' : 'averaged over 10-minute steps';
+
+    $('focus-origin-head').textContent = agentKind ? 'Where it comes from' : f.kind === 'asn' ? 'Its prefixes and addresses' : 'Its addresses';
+    $('focus-more-head').textContent = fleet ? 'User agents and machines' : 'User agents and sites';
+    const total = t ? t.reqs : 1;
+    const errors = { label: 'Errors', num: true, cell: (r) => fmt.pct(pct(r.e4 + r.e5, r.reqs)) };
+    cards.focusAgents.title.textContent = agentKind ? 'The exact strings, and how they were judged' : 'User agents it sent';
+    cards.focusAgents.sub.textContent = agentKind ? '' : 'its busiest combinations';
+    renderTable(cards.focusAgents.wrap, [
+      { label: 'User agent', cls: 'key', cell: (r) => keyCell(r.ua == null ? '(text not kept)' : r.ua || '(empty)',
+        [r.agent, r.reason].filter(Boolean).join(' · '), pct(r.reqs, total), null,
+        r.ua == null || (f.kind === 'ua' && r.ua === f.key) ? null : zoomButton('ua', r.ua)) },
+      { label: 'Kind', cell: (r) => h('span', { class: 'pill ' + (r.verdict === 'fake' ? 'critical' : r.verdict === 'browser' ? 'ok' : 'notice'), text: KIND_LABEL[r.verdict] }) },
+      { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
+      { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
+      errors,
+    ], data.agents, { empty: 'Nothing recorded in this period' });
+
+    const placeColumns = (first) => [first,
+      { label: 'Requests', num: true, cell: (r) => fmt.compact(r.reqs) },
+      { label: 'Traffic', num: true, cell: (r) => fmt.bytes(r.bytes) },
+      errors,
+      { label: 'Avg time', num: true, cell: (r) => fmt.ms(r.avg_ms) },
+      { label: 'Client types', cell: mixBar }];
+    const card = cards.focusPlaces;
+    if (fleet) {
+      card.title.textContent = 'Machines that saw it';
+      card.sub.textContent = 'click a row to look at it on that machine';
+      renderTable(card.wrap, placeColumns({ label: 'Machine', cls: 'key', cell: (r) => keyCell(r.name, null, pct(r.reqs, total)) }),
+        data.machines, { onRow: (r) => go({ view: 'machine', client: r.client, site: '' }), empty: 'No machine saw it in this period' });
+    } else {
+      card.title.textContent = 'Sites it asked for';
+      card.sub.textContent = state.site ? '' : 'click a row to narrow the page to that site';
+      renderTable(card.wrap, placeColumns({ label: 'Site', cls: 'key', cell: (r) => keyCell(r.site, null, pct(r.reqs, total)) }),
+        data.sites, { onRow: state.site ? null : (r) => go({ site: r.site }), empty: 'Nothing recorded in this period' });
+    }
+  }
+
   // ------------------------------------------------------------ findings --
+  /* The looking glass of a finding opens the machine it was found on, narrowed to
+     the origin it is about. */
+  function findingZoom(f, more) {
+    return zoomButton(f.level, f.level === 'asn' ? f.details.asn : f.key, more);
+  }
   async function loadFindings() {
     const data = await api(`api/findings?client=all&state=${state.findingsState}`);
     const what = { ip: 'Address', prefix: 'Prefix', asn: 'Network' };
@@ -898,7 +1125,7 @@
     renderTable($('findings-table'), [
       { label: 'Severity', cell: (f) => h('span', { class: 'pill ' + (f.active ? f.severity : 'off'), text: f.severity }) },
       { label: 'Machine', cell: (f) => h('a', { href: '#', text: f.client_name, onclick: (e) => { e.preventDefault(); go({ view: 'machine', client: f.client, site: '' }); } }) },
-      { label: 'Origin', cell: (f) => [h('span', { class: 'mono', text: f.key }),
+      { label: 'Origin', cell: (f) => [findingZoom(f, { view: 'machine', client: f.client, site: '' }), h('span', { class: 'mono', text: f.key }),
         h('span', { class: 'sub', text: `${what[f.level]} · ${f.details.as_name}` + (f.level !== 'asn' && f.details.asn > 0 ? ` · AS${f.details.asn}` : '') })] },
       { label: 'Why', cls: 'wrap', cell: (f) => f.details.rules.map((r) => h('div', { text: r.text })) },
       { label: 'Requests / min', num: true, cell: (f) => [fmt.compact(f.details.per_minute), h('span', { class: 'sub', text: 'peak ' + fmt.compact(f.details.peak_per_minute) })] },
@@ -978,7 +1205,7 @@
   // ------------------------------------------------------------- refresh --
   function due(key, seconds, force) {
     const now = Date.now();
-    const context = [state.view, state.client, state.site, state.range, state.findingsState].join('|');
+    const context = [state.view, state.client, state.site, state.range, state.findingsState, focusText()].join('|');
     const entry = state.loaded[key];
     if (!force && entry && entry.context === context && now - entry.at < seconds * 1000 - 500) return false;
     state.loaded[key] = { at: now, context };
@@ -991,7 +1218,10 @@
     try {
       await loadOverview();
       const jobs = [];
-      if (state.view === 'fleet') {
+      if (focusOn()) {
+        if (state.view === 'machine' && due('sites', 60, force)) jobs.push(loadSites());
+        if (due('focus', TABLES_EVERY[state.range], force)) jobs.push(loadFocus());
+      } else if (state.view === 'fleet') {
         if (due('fleetSeries', SERIES_EVERY[state.range], force)) jobs.push(loadFleetSeries());
         if (due('fleetTables', TABLES_EVERY[state.range] * 2, force)) jobs.push(loadFleetTables());
       } else if (state.view === 'machine' && state.client !== 'all') {
@@ -1025,6 +1255,7 @@
       go({ client, site: '', view: client === 'all' ? (state.view === 'machine' ? 'fleet' : state.view) : 'machine' });
     });
     $('pick-site').addEventListener('change', (e) => go({ site: e.target.value }));
+    for (const id of ['focus-clear', 'focus-back']) $(id).addEventListener('click', () => go({ focus: null }));
     for (const b of $('findings-state').querySelectorAll('button')) {
       b.addEventListener('click', () => {
         for (const other of $('findings-state').children) other.setAttribute('aria-pressed', String(other === b));
@@ -1043,6 +1274,7 @@
       for (const chart of Object.values(C)) chart.render();
       if (state.overview && state.view === 'fleet') renderFleetOverview();
       if (state.tables && state.view === 'machine') renderMachineTables(state.tables);
+      if (state.focusData && focusOn()) renderFocus(state.focusData);
     });
     window.addEventListener('hashchange', () => { readHash(); applyState(); refresh(true); });
 

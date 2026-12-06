@@ -16,6 +16,13 @@ per URI, Host header and country. They are counted in 10-minute buckets (kept 48
 hours) and in daily buckets (kept 30 days). A bucket that has closed is trimmed to
 its busiest entries, so the long tail of one-off visitors does not pile up forever.
 
+One more tally, the *pairs*, records which user agent each address sent. It is what
+lets the dashboard zoom in on one origin and list its user agents, or on one user
+agent and list where it comes from. Pairs are the most numerous thing there is, so
+the user agent is stored as a number (see agent_id) with its text kept once, and a
+closed bucket keeps only its busiest pairs plus the leading few of every address
+and user agent that made the top lists.
+
 Each store is only ever written by one thread (its ingest worker). The dashboard
 reads through separate read-only connections, which SQLite's write-ahead log allows
 without either side waiting for the other.
@@ -23,6 +30,8 @@ without either side waiting for the other.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import logging
 import sqlite3
@@ -39,6 +48,17 @@ TIER_STEP = {TIER_MINUTE: 60, TIER_TEN: 600}
 FINE = 600
 DAY = 86400
 RES_FINE, RES_DAY = 0, 1
+
+# Columns that were added to a table after the first databases were made. A database
+# from before gets them when it is next opened; rows from before keep the default.
+ADDED_COLUMNS = {
+    "ua_stats": ("dur INTEGER NOT NULL DEFAULT 0", "e4 INTEGER NOT NULL DEFAULT 0", "e5 INTEGER NOT NULL DEFAULT 0"),
+}
+
+# Of every address and every user agent that is in a closed bucket's top lists, this
+# many of its pairs are kept whatever their size, so that zooming in on something
+# the dashboard lists always has something to show.
+PAIRS_PER_MEMBER = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
@@ -69,8 +89,20 @@ CREATE TABLE IF NOT EXISTS net_stats (
 CREATE TABLE IF NOT EXISTS ua_stats (
     res INTEGER NOT NULL, bucket INTEGER NOT NULL, site TEXT NOT NULL, ua TEXT NOT NULL,
     verdict INTEGER NOT NULL, reason INTEGER NOT NULL, family TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
-    reqs INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+    reqs INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, dur INTEGER NOT NULL DEFAULT 0,
+    e4 INTEGER NOT NULL DEFAULT 0, e5 INTEGER NOT NULL DEFAULT 0,
     UNIQUE (res, bucket, site, ua, verdict, reason));
+CREATE TABLE IF NOT EXISTS pair_stats (
+    res INTEGER NOT NULL, bucket INTEGER NOT NULL, site TEXT NOT NULL, ip TEXT NOT NULL,
+    agent INTEGER NOT NULL, verdict INTEGER NOT NULL, reason INTEGER NOT NULL,
+    asn INTEGER NOT NULL DEFAULT 0, prefix TEXT NOT NULL DEFAULT '',
+    reqs INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, dur INTEGER NOT NULL DEFAULT 0,
+    e4 INTEGER NOT NULL DEFAULT 0, e5 INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (res, bucket, site, ip, agent, verdict, reason));
+CREATE INDEX IF NOT EXISTS pair_stats_agent ON pair_stats (res, bucket, agent);
+CREATE TABLE IF NOT EXISTS agent_names (
+    agent INTEGER PRIMARY KEY, ua TEXT NOT NULL, family TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS agent_names_name ON agent_names (name);
 CREATE TABLE IF NOT EXISTS dim_stats (
     res INTEGER NOT NULL, bucket INTEGER NOT NULL, site TEXT NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,
     reqs INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, dur INTEGER NOT NULL DEFAULT 0,
@@ -99,11 +131,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (res, bucket, site, prefix) DO UPDATE SET asn=excluded.asn, {_COUNTERS},
     e4=e4+excluded.e4, e5=e5+excluded.e5, {_VERDICTS}"""
 
-UA_UPSERT = """
-INSERT INTO ua_stats (res, bucket, site, ua, verdict, reason, family, agent, reqs, bytes)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (res, bucket, site, ua, verdict, reason) DO UPDATE SET
-    reqs=reqs+excluded.reqs, bytes=bytes+excluded.bytes"""
+UA_UPSERT = f"""
+INSERT INTO ua_stats (res, bucket, site, ua, verdict, reason, family, agent, reqs, bytes, dur, e4, e5)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (res, bucket, site, ua, verdict, reason) DO UPDATE SET {_COUNTERS},
+    e4=e4+excluded.e4, e5=e5+excluded.e5"""
+
+PAIR_UPSERT = f"""
+INSERT INTO pair_stats (res, bucket, site, ip, agent, verdict, reason, asn, prefix, reqs, bytes, dur, e4, e5)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (res, bucket, site, ip, agent, verdict, reason) DO UPDATE SET asn=excluded.asn, prefix=excluded.prefix,
+    {_COUNTERS}, e4=e4+excluded.e4, e5=e5+excluded.e5"""
 
 DIM_UPSERT = f"""
 INSERT INTO dim_stats (res, bucket, site, dim, key, reqs, bytes, dur, errs)
@@ -126,6 +164,18 @@ MAX_ROWS_PER_PACKET = 50_000
 
 class PacketError(ValueError):
     """A packet that cannot be used. The message is safe to log."""
+
+
+@functools.lru_cache(maxsize=100_000)
+def agent_id(text: str) -> int:
+    """The number a user agent string goes by in the pairs table.
+
+    It is worked out from the text alone, so the dashboard can ask for a user agent
+    without a lookup, and two machines give the same string the same number. 63 bits
+    are plenty: two different strings sharing a number would take billions of them.
+    """
+    digest = hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") >> 1
 
 
 def _n(value) -> int:
@@ -241,6 +291,12 @@ class ClientStore:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA temp_store=MEMORY")
         self.conn.executescript(SCHEMA)
+        for table, columns in ADDED_COLUMNS.items():
+            have = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+            for column in columns:
+                if column.split()[0] not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        self.conn.create_function("agent_id", 1, agent_id, deterministic=True)
         row = self.conn.execute("SELECT value FROM meta WHERE key='last_seq'").fetchone()
         self.last_seq = int(row[0]) if row else 0
         self._points: dict[tuple, list] = {}      # (tier, site, ts) -> [data, Sketch or None]
@@ -248,11 +304,14 @@ class ClientStore:
         self._net: dict[tuple, list] = {}
         self._ua: dict[tuple, list] = {}
         self._dim: dict[tuple, list] = {}
+        self._pair: dict[tuple, list] = {}
+        self._names: dict[int, tuple] = {}         # agent number -> (text, family, name)
         self._sites: dict[str, int] = {}
         self._dirty: set[tuple[int, int]] = set()  # (res, bucket) changed since their last trim
         self._last_flush = time.monotonic()
         self._last_prune = 0.0
         self._last_day_trim = 0.0
+        self._last_name_prune = 0.0
         self.last_detect = 0.0
         self.packets = 0
         self.rejected = 0
@@ -406,12 +465,27 @@ class ClientStore:
                 tally[5] += e5
                 tally[6 + verdict] += reqs
 
+                number = agent_id(ua_key)
+                pair_key = (bucket, site, ip, number, verdict, reason)
+                tally = self._pair.get(pair_key)
+                if tally is None:
+                    tally = self._pair[pair_key] = [asn, prefix, 0, 0, 0, 0, 0]
+                    self._names[number] = (ua_key, family, agent)
+                tally[2] += reqs
+                tally[3] += nbytes
+                tally[4] += dur
+                tally[5] += e4
+                tally[6] += e5
+
             agent_key = (bucket, site, ua_key, verdict, reason)
             tally = self._ua.get(agent_key)
             if tally is None:
-                tally = self._ua[agent_key] = [family, agent, 0, 0]
+                tally = self._ua[agent_key] = [family, agent, 0, 0, 0, 0, 0]
             tally[2] += reqs
             tally[3] += nbytes
+            tally[4] += dur
+            tally[5] += e4
+            tally[6] += e5
 
         for row in (packet.get("uris") or [])[:2000]:
             try:
@@ -508,12 +582,14 @@ class ClientStore:
     def flush(self) -> None:
         """Writes the tallies gathered since the last flush to the database."""
         self._last_flush = time.monotonic()
-        if not (self._ip or self._net or self._ua or self._dim or self._sites):
+        if not (self._ip or self._net or self._ua or self._dim or self._pair or self._sites):
             return
         ip, self._ip = self._ip, {}
         net, self._net = self._net, {}
         agents, self._ua = self._ua, {}
         dims, self._dim = self._dim, {}
+        pairs, self._pair = self._pair, {}
+        names, self._names = self._names, {}
         sites, self._sites = self._sites, {}
         conn = self.conn
         conn.execute("BEGIN")
@@ -529,6 +605,11 @@ class ClientStore:
                     for (b, site, text, verdict, reason), vals in agents.items()))
                 conn.executemany(DIM_UPSERT, (
                     (res, b // size * size, site, dim, key, *vals) for (b, site, dim, key), vals in dims.items()))
+                conn.executemany(PAIR_UPSERT, (
+                    (res, b // size * size, site, addr, number, verdict, reason, *vals)
+                    for (b, site, addr, number, verdict, reason), vals in pairs.items()))
+            conn.executemany("INSERT OR IGNORE INTO agent_names (agent, ua, family, name) VALUES (?, ?, ?, ?)",
+                             ((number, *row) for number, row in names.items()))
             conn.executemany(
                 "INSERT INTO sites (site, first_seen, last_seen) VALUES (?, ?, ?) "
                 "ON CONFLICT (site) DO UPDATE SET first_seen=MIN(first_seen, excluded.first_seen), "
@@ -557,13 +638,13 @@ class ClientStore:
                     continue            # still filling (with a little grace for stragglers)
                 self._trim(res, bucket, int(tables.keep_ips_per_bucket), int(tables.keep_ips_per_site),
                            int(tables.keep_nets_per_site), int(tables.keep_agents_per_site),
-                           int(tables.keep_dims_per_site))
+                           int(tables.keep_dims_per_site), int(tables.keep_pairs_per_bucket))
             else:
                 if bucket + DAY > now and not trim_days:
                     continue            # today: trimmed once an hour, not every minute
                 self._trim(res, bucket, int(tables.keep_ips_per_day), int(tables.keep_ips_per_site) * 4,
                            int(tables.keep_nets_per_site) * 4, int(tables.keep_agents_per_site) * 2,
-                           int(tables.keep_dims_per_site) * 2)
+                           int(tables.keep_dims_per_site) * 2, int(tables.keep_pairs_per_day))
             self._dirty.discard((res, bucket))
         if trim_days:
             self._last_day_trim = now
@@ -571,7 +652,8 @@ class ClientStore:
             self._last_prune = now
             self.prune(now)
 
-    def _trim(self, res: int, bucket: int, ips: int, ips_site: int, nets: int, agents: int, dims: int) -> None:
+    def _trim(self, res: int, bucket: int, ips: int, ips_site: int, nets: int, agents: int, dims: int,
+              pairs: int) -> None:
         conn = self.conn
         args = {"res": res, "bucket": bucket}
         conn.execute("BEGIN")
@@ -625,6 +707,21 @@ class ClientStore:
                                ROW_NUMBER() OVER (PARTITION BY site, dim ORDER BY dur DESC) by_d
                         FROM dim_stats WHERE res=:res AND bucket=:bucket)
                     WHERE by_r<=:n OR by_d<=:n/4)""", {**args, "n": dims})
+            # Pairs go last, because what is kept depends on what survived above: the
+            # busiest pairs of the bucket, and the leading few of every address and of
+            # every user agent that is still in the lists.
+            conn.execute("""
+                DELETE FROM pair_stats WHERE res=:res AND bucket=:bucket AND rowid NOT IN (
+                    SELECT rid FROM (
+                        SELECT rowid rid, ip, agent, ROW_NUMBER() OVER (ORDER BY reqs DESC) by_r,
+                               ROW_NUMBER() OVER (PARTITION BY ip ORDER BY reqs DESC) by_ip,
+                               ROW_NUMBER() OVER (PARTITION BY agent ORDER BY reqs DESC) by_agent
+                        FROM pair_stats WHERE res=:res AND bucket=:bucket)
+                    WHERE by_r<=:n
+                       OR (by_ip<=:k AND ip IN (SELECT ip FROM ip_stats WHERE res=:res AND bucket=:bucket))
+                       OR (by_agent<=:k AND agent IN (
+                               SELECT agent_id(ua) FROM ua_stats WHERE res=:res AND bucket=:bucket)))""",
+                         {**args, "n": pairs, "k": PAIRS_PER_MEMBER})
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -641,12 +738,16 @@ class ClientStore:
             conn.execute("DELETE FROM points WHERE tier=? AND ts<?", (TIER_RAW, raw_before))
             conn.execute("DELETE FROM points WHERE tier=? AND ts<?", (TIER_MINUTE, minute_before))
             conn.execute("DELETE FROM points WHERE tier=? AND ts<?", (TIER_TEN, ten_before))
-            for table in ("ip_stats", "net_stats", "ua_stats", "dim_stats"):
+            for table in ("ip_stats", "net_stats", "ua_stats", "dim_stats", "pair_stats"):
                 conn.execute(f"DELETE FROM {table} WHERE res=? AND bucket<?", (RES_FINE, minute_before - FINE))
                 conn.execute(f"DELETE FROM {table} WHERE res=? AND bucket<?", (RES_DAY, ten_before - DAY))
             conn.execute("DELETE FROM findings WHERE active=0 AND last_seen<?",
                          (int(now - float(keep.findings_days) * DAY),))
             conn.execute("DELETE FROM sites WHERE last_seen<?", (ten_before,))
+            if now - self._last_name_prune >= 3600:
+                # The text of user agents no pair refers to any more.
+                self._last_name_prune = now
+                conn.execute("DELETE FROM agent_names WHERE agent NOT IN (SELECT agent FROM pair_stats)")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")

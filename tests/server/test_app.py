@@ -68,7 +68,7 @@ async def test_nothing_of_the_dashboard_is_served_without_a_login(server):
     assert "/auth" in page.headers["Location"]
     for path in ("/static/js/dashboard.js", "/static/css/dashboard.css", "/api/overview", "/api/me",
                  "/api/admin/clients", "/api/findings", "/api/health", "/api/tables", "/api/origins",
-                 "/api/sites"):
+                 "/api/sites", "/api/focus?focus=ip:192.0.2.10"):
         response = await client.get(path, headers=API, scheme="https")
         assert response.status_code in (401, 403), path
         assert b"Churn" not in await response.get_data()
@@ -78,7 +78,7 @@ async def test_a_login_without_root_gets_nothing(server):
     client = server.app.test_client()
     await login(client, server.app, "alice", root=False)
     for path in ("/", "/static/js/dashboard.js", "/api/overview", "/api/admin/clients", "/api/origins",
-                 "/api/sites"):
+                 "/api/sites", "/api/focus?focus=ip:192.0.2.10"):
         response = await client.get(path, headers=API, scheme="https")
         assert response.status_code == 403, path
     response = await client.post("/api/admin/clients/" + "0" * 64 + "/approve", headers={**API, **ADMIN},
@@ -112,7 +112,24 @@ async def test_origin_lists_only_come_in_the_orders_that_exist(server):
             assert (answer["level"], answer["sort"], answer["order"], answer["rows"]) == (level, sort, "asc", [])
     assert (await (await ask("")).get_json())["sort"] == "reqs"
     # Anything else is refused rather than guessed at; none of it ever reaches SQL.
-    for bad in ("level=cities", "sort=dur", "sort=reqs;--", "order=sideways", "range=1y"):
+    for bad in ("level=cities", "sort=dur", "sort=reqs;--", "order=sideways", "range=1y", "focus=city:Paris"):
+        assert (await ask(bad)).status_code == 400, bad
+
+
+async def test_zooming_in_needs_something_to_zoom_in_on(server):
+    client = server.app.test_client()
+    await login(client, server.app, "rootuser", root=True)
+
+    async def ask(query):
+        return await client.get("/api/focus?" + query, headers=API, scheme="https")
+
+    answer = await (await ask("focus=ua:curl/8.5.0&range=6h")).get_json()
+    assert (answer["kind"], answer["key"], answer["totals"], answer["machines"]) == ("ua", "curl/8.5.0", None, [])
+    assert (await (await ask("focus=asn:64500")).get_json())["about"]["asn"] == 64500
+    # A narrowed origin list says what it was narrowed to.
+    listing = await client.get("/api/origins?focus=prefix:192.0.2.0/24", headers=API, scheme="https")
+    assert (await listing.get_json())["focus"] == "prefix:192.0.2.0/24"
+    for bad in ("", "focus=", "focus=192.0.2.10", "focus=asn:google", "focus=prefix:somewhere", "focus=ip:192.0.2.10&range=1y"):
         assert (await ask(bad)).status_code == 400, bad
 
 

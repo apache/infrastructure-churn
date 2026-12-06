@@ -12,12 +12,13 @@ looking at the same page do not each pay for it.
 from __future__ import annotations
 
 import concurrent.futures
+import ipaddress
 import json
 import os
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from .. import wire
 from . import sketch as sk
@@ -452,6 +453,71 @@ def tables(paths: list[str], site: str, range_key: str, now: float, top_n: int) 
 
 
 # ----------------------------------------------------------------------------------
+# Looking at one origin or one user agent only
+# ----------------------------------------------------------------------------------
+#
+# The dashboard can zoom in on a single network, prefix, block of addresses, address
+# or user agent. That is a Focus: what kind of thing, and which one. It narrows the
+# origin lists further down, and focus_activity() at the end of this file draws up
+# everything else there is to say about it.
+
+FOCUS_KINDS = ("asn", "prefix", "block", "ip", "agent", "ua")
+AGENT_KINDS = ("agent", "ua")       # "agent" is a family and version, "ua" one exact string
+
+
+class Focus(NamedTuple):
+    kind: str
+    key: Any
+
+    @property
+    def text(self) -> str:
+        return f"{self.kind}:{self.key}"
+
+
+def parse_focus(text: str | None) -> Focus | None:
+    """Reads "kind:key" as the dashboard sends it. Raises ValueError for anything else."""
+    if not text:
+        return None
+    kind, colon, key = text.partition(":")
+    if not colon or kind not in FOCUS_KINDS:
+        raise ValueError("unknown kind of filter")
+    if kind == "asn":
+        number = int(key)
+        if not -1 <= number < 2 ** 32:
+            raise ValueError("no such AS number")
+        return Focus(kind, number)
+    if kind in ("prefix", "block"):
+        if key != "invalid":
+            ipaddress.ip_network(key, strict=False)
+    elif kind == "ip":
+        if not key or len(key) > 64:
+            raise ValueError("not an address")
+    elif len(key) > 300 or (kind == "agent" and not key):
+        raise ValueError("not a user agent")
+    return Focus(kind, key)
+
+
+def _focus_cond(focus: Focus, table: str) -> tuple[str, tuple]:
+    """The condition that picks the focus out of one of the tally tables."""
+    if focus.kind in AGENT_KINDS:
+        if table == "ua_stats":
+            return f"{focus.kind}=?", (focus.key,)
+        if focus.kind == "ua":
+            return "agent=?", (st.agent_id(focus.key),)
+        return "agent IN (SELECT agent FROM agent_names WHERE name=?)", (focus.key,)
+    if focus.kind == "block":
+        return "addr_block(ip)=?", (focus.key,)
+    return f"{focus.kind}=?", (focus.key,)
+
+
+def _focus_home(focus: Focus) -> str:
+    """The table that knows the most about a focus: the one its totals are read from."""
+    if focus.kind in AGENT_KINDS:
+        return "ua_stats"
+    return "net_stats" if focus.kind in ("asn", "prefix") else "ip_stats"
+
+
+# ----------------------------------------------------------------------------------
 # Where requests come from
 # ----------------------------------------------------------------------------------
 #
@@ -487,13 +553,28 @@ _ORIGIN_BASE = {
     "blocks": "SELECT addr_block(ip) block, MAX(asn) asn, {sums}, bit_or(uas) uas, COUNT(DISTINCT ip) ips "
               "FROM ip_stats WHERE {where} GROUP BY addr_block(ip)",
 }
+# The same four lists for one user agent: who sent it. These come from the pairs,
+# where the kind of client is a column of its own instead of five counters.
+_PAIR_SUMS = (", ".join(f"SUM({name}) {name}" for name in ("reqs", "bytes", "dur", "e4", "e5")) + ", "
+              + ", ".join(f"SUM(CASE WHEN verdict={index} THEN reqs ELSE 0 END) {name}"
+                          for index, name in enumerate(VERDICT_KEYS)))
+_PAIR_BASE = {
+    "asns": "SELECT asn, {sums}, COUNT(DISTINCT prefix) prefixes, COUNT(DISTINCT ip) ips "
+            "FROM pair_stats WHERE {where} GROUP BY asn",
+    "prefixes": "SELECT prefix, MAX(asn) asn, {sums}, COUNT(DISTINCT ip) ips FROM pair_stats WHERE {where} "
+                "GROUP BY prefix",
+    "ips": "SELECT ip, MAX(asn) asn, MAX(prefix) prefix, {sums} FROM pair_stats WHERE {where} GROUP BY ip",
+    "blocks": "SELECT addr_block(ip) block, MAX(asn) asn, {sums}, COUNT(DISTINCT ip) ips "
+              "FROM pair_stats WHERE {where} GROUP BY addr_block(ip)",
+}
+_ORIGIN_TABLE = {"asns": "net_stats", "prefixes": "net_stats", "ips": "ip_stats", "blocks": "ip_stats"}
 _SCORE_SQL = "(" + " + ".join(f"{name}*{weight}" for name, weight in TYPE_WEIGHTS.items() if weight) + ")/MAX(1, reqs)"
 _ORDER_SQL = {"reqs": "reqs", "bytes": "bytes", "errors": "(e4 + e5)*1.0/MAX(1, reqs)", "types": _SCORE_SQL}
 # What a list is counted in, for the lists where the fleet view has to count members
 # across machines: the prefixes of a network, the addresses of a block.
 _MEMBERS_SQL = {
-    "asns": "SELECT DISTINCT asn, prefix FROM net_stats WHERE {where} AND asn IN ({marks})",
-    "blocks": "SELECT DISTINCT addr_block(ip), ip FROM ip_stats WHERE {where} AND addr_block(ip) IN ({marks})",
+    "asns": "SELECT DISTINCT asn, prefix FROM {table} WHERE {where} AND asn IN ({marks})",
+    "blocks": "SELECT DISTINCT addr_block(ip), ip FROM {table} WHERE {where} AND addr_block(ip) IN ({marks})",
 }
 _MEMBER_COUNT = {"asns": "prefixes", "blocks": "ips"}
 
@@ -517,17 +598,37 @@ def _rank(rows: list[dict], key: str, sort: str, descending: bool) -> list[dict]
     return sorted(rows, key=lambda row: (sign * _sort_value(row, sort), -row["reqs"], row[key]))
 
 
+def _origin_scope(site: str, range_key: str, now: float, level: str,
+                  focus: Focus | None) -> tuple[int, str, tuple, bool] | None:
+    """_scope() for an origin list, narrowed to a focus: (start, WHERE, arguments, from the pairs?).
+
+    None when the list has nothing to say about the focus: a single address has no
+    list of networks.
+    """
+    since, where, args = _scope(site, range_key, now)
+    if focus is None:
+        return since, where, args, False
+    pairs = focus.kind in AGENT_KINDS
+    table = "pair_stats" if pairs else _ORIGIN_TABLE[level]
+    if table == "net_stats" and focus.kind in ("ip", "block"):
+        return None
+    cond, more = _focus_cond(focus, table)
+    return since, f"{where} AND {cond}", args + more, pairs
+
+
 def _origin_query(conn, where: str, args: tuple, level: str, sort: str, descending: bool, limit: int,
-                  floor: int, keys: list | None = None) -> list[dict]:
+                  floor: int, keys: list | None = None, pairs: bool = False) -> list[dict]:
     key = _ORIGIN_KEY[level]
-    sql = f"SELECT * FROM ({_ORIGIN_BASE[level].format(sums=_ORIGIN_SUMS, where=where)}) WHERE reqs>=?"
+    base = (_PAIR_BASE[level].format(sums=_PAIR_SUMS, where=where) if pairs
+            else _ORIGIN_BASE[level].format(sums=_ORIGIN_SUMS, where=where))
+    sql = f"SELECT * FROM ({base}) WHERE reqs>=?"
     params = args + (floor,)
     if keys is not None:
         sql += f" AND {key} IN ({','.join('?' * len(keys))})"
         params += tuple(keys)
     sql += f" ORDER BY {_ORDER_SQL[sort]} {'DESC' if descending else 'ASC'}, reqs DESC, {key} LIMIT ?"
     rows = _rows(conn, sql, params + (limit,))
-    if level == "prefixes" and rows:
+    if level == "prefixes" and rows and not pairs:
         # How many addresses each listed prefix had. The stored figure is only filled
         # in when a bucket closes, so count the live rows too and take the larger.
         marks = ",".join("?" * len(rows))
@@ -552,35 +653,63 @@ def _origin_total(conn, site: str, since: int) -> tuple[int, int]:
     return int(reqs or 0), int(nbytes or 0)
 
 
+def _focus_total(conn, site: str, range_key: str, now: float, focus: Focus) -> tuple[int, int]:
+    """All requests and bytes of the focus in the period, for the shares within it."""
+    _since, where, args = _scope(site, range_key, now)
+    table = _focus_home(focus)
+    cond, more = _focus_cond(focus, table)
+    reqs, nbytes = conn.execute(f"SELECT SUM(reqs), SUM(bytes) FROM {table} WHERE {where} AND {cond}",
+                                args + more).fetchone()
+    return int(reqs or 0), int(nbytes or 0)
+
+
 def _origin_part(path: str, site: str, range_key: str, now: float, level: str, sort: str, descending: bool,
-                 limit: int, floor: int) -> tuple[list[dict], int, int]:
-    """One machine's list, already in order, and the machine's totals for the period."""
-    since, where, args = _scope(site, range_key, now)
+                 limit: int, floor: int, focus: Focus | None = None) -> tuple[list[dict], int, int]:
+    """One machine's list, already in order, and the machine's totals for the period.
+
+    With a focus the totals are those of the focus, so that a row's share says how
+    much of it the row accounts for.
+    """
+    scope = _origin_scope(site, range_key, now, level, focus)
     conn = connect(path)
-    if conn is None:
+    if conn is None or scope is None:
+        if conn is not None:
+            conn.close()
         return [], 0, 0
+    since, where, args, pairs = scope
     try:
-        rows = _origin_query(conn, where, args, level, sort, descending, limit, floor)
+        rows = _origin_query(conn, where, args, level, sort, descending, limit, floor, pairs=pairs)
+        if focus is not None:
+            return (rows, *_focus_total(conn, site, range_key, now, focus))
         return (rows, *_origin_total(conn, site, since))
+    except sqlite3.OperationalError:
+        # A database from before pairs were kept, that has had no packet since.
+        return [], 0, 0
     finally:
         conn.close()
 
 
 def _origin_exact(path: str, site: str, range_key: str, now: float, level: str,
-                  keys: list) -> tuple[list[dict], dict]:
+                  keys: list, focus: Focus | None = None) -> tuple[list[dict], dict]:
     """What one machine has on exactly these origins, however small they are there."""
-    _since, where, args = _scope(site, range_key, now)
+    scope = _origin_scope(site, range_key, now, level, focus)
     conn = connect(path)
-    if conn is None:
+    if conn is None or scope is None:
+        if conn is not None:
+            conn.close()
         return [], {}
+    _since, where, args, pairs = scope
     try:
-        rows = _origin_query(conn, where, args, level, "reqs", True, len(keys), 1, keys)
+        rows = _origin_query(conn, where, args, level, "reqs", True, len(keys), 1, keys, pairs)
         members: dict = {}
         if level in _MEMBERS_SQL:
-            sql = _MEMBERS_SQL[level].format(where=where, marks=",".join("?" * len(keys)))
+            sql = _MEMBERS_SQL[level].format(table="pair_stats" if pairs else _ORIGIN_TABLE[level],
+                                             where=where, marks=",".join("?" * len(keys)))
             for owner, member in conn.execute(sql, args + tuple(keys)):
                 members.setdefault(owner, set()).add(member)
         return rows, members
+    except sqlite3.OperationalError:
+        return [], {}
     finally:
         conn.close()
 
@@ -607,8 +736,12 @@ def _add_origins(parts, key: str) -> dict:
 
 
 def origins(paths: list[str], site: str, range_key: str, now: float, level: str, sort: str,
-            descending: bool, top_n: int, ipdata) -> dict:
-    """One origin list, in the order asked for, for one client or several added together."""
+            descending: bool, top_n: int, ipdata, focus: Focus | None = None) -> dict:
+    """One origin list, in the order asked for, for one client or several added together.
+
+    With a focus the list is narrowed to it: the prefixes and addresses of one network,
+    the addresses of one prefix or block, or the origins that sent one user agent.
+    """
     key = _ORIGIN_KEY[level]
     floor = RATIO_FLOOR if sort in RATIO_SORTS else 1
     since, _where, _args = _scope(site, range_key, now)
@@ -616,7 +749,7 @@ def origins(paths: list[str], site: str, range_key: str, now: float, level: str,
     rows: list[dict] = []
     if len(paths) == 1:
         rows, total_reqs, total_bytes = _origin_part(paths[0], site, range_key, now, level, sort, descending,
-                                                     top_n, floor)
+                                                     top_n, floor, focus)
     elif paths:
         # Across the fleet this takes two rounds. First every machine names its own
         # front-runners in the order asked for, a longer list than is shown so that an
@@ -626,13 +759,13 @@ def origins(paths: list[str], site: str, range_key: str, now: float, level: str,
         # round a ratio such as the error share would be worked out from only the
         # machines where the origin happened to stand out.
         firsts = list(_pool.map(lambda p: _origin_part(p, site, range_key, now, level, sort, descending,
-                                                       top_n * 8, floor), paths))
+                                                       top_n * 8, floor, focus), paths))
         total_reqs = sum(part[1] for part in firsts)
         total_bytes = sum(part[2] for part in firsts)
         named = _rank(list(_add_origins((part[0] for part in firsts), key).values()), key, sort, descending)
         keys = [row[key] for row in named[:top_n * 4]]
         if keys:
-            seconds = list(_pool.map(lambda p: _origin_exact(p, site, range_key, now, level, keys), paths))
+            seconds = list(_pool.map(lambda p: _origin_exact(p, site, range_key, now, level, keys, focus), paths))
             merged = _add_origins((part[0] for part in seconds), key)
             if level in _MEMBER_COUNT:
                 members: dict = {}
@@ -654,6 +787,7 @@ def origins(paths: list[str], site: str, range_key: str, now: float, level: str,
             row["known"] = ipdata.known_host(row["ip"])
     return {
         "level": level, "sort": sort, "order": "desc" if descending else "asc", "since": since,
+        "focus": focus.text if focus else "",
         "min_requests": floor if floor > 1 else 0,
         "total": {"reqs": total_reqs, "bytes": total_bytes},
         "rows": rows,
@@ -731,3 +865,153 @@ def file_size(path: str) -> int:
         except OSError:
             pass
     return total
+
+
+# ----------------------------------------------------------------------------------
+# Everything about one origin or one user agent
+# ----------------------------------------------------------------------------------
+#
+# What the dashboard shows when it is zoomed in: how much the focus did over time,
+# on which sites and machines, and which user agents an origin sent. (Who sent a
+# user agent is an origin list; see origins() above.) It is read from the tallies,
+# so it comes in their steps, 10 minutes or a day, and it only knows what the
+# tallies kept: something that was never among the busiest of a step has gaps.
+
+
+def _focus_part(path: str, site: str, range_key: str, now: float, focus: Focus, limit: int) -> dict | None:
+    """What one machine has on the focus, as rows that can be added to another machine's."""
+    since, where, args = _scope(site, range_key, now)
+    conn = connect(path)
+    if conn is None:
+        return None
+    table = _focus_home(focus)
+    cond, more = _focus_cond(focus, table)
+    mine, margs = f"{where} AND {cond}", args + more
+    # ua_stats says what kind of client a row is in a column, as the pairs do.
+    sums = _PAIR_SUMS if table == "ua_stats" else _ORIGIN_SUMS
+    counts = "SUM(reqs) reqs, SUM(bytes) bytes, SUM(e4) e4, SUM(e5) e5"
+    try:
+        part: dict[str, Any] = {"asn": None}
+        part["buckets"] = _rows(conn, f"SELECT bucket, {sums} FROM {table} WHERE {mine} GROUP BY bucket", margs)
+        part["sites"] = _rows(conn, f"SELECT site, {sums} FROM {table} WHERE {mine} GROUP BY site "
+                                    "ORDER BY reqs DESC LIMIT ?", margs + (limit,))
+        if table == "ua_stats":
+            # The exact strings behind it, and how each was judged.
+            part["agents"] = _rows(conn, f"SELECT ua, MAX(agent) agent, verdict, reason, {counts} FROM ua_stats "
+                                         f"WHERE {mine} GROUP BY ua, verdict, reason ORDER BY reqs DESC LIMIT ?",
+                                   margs + (limit,))
+        else:
+            row = conn.execute(f"SELECT asn FROM {table} WHERE {mine} ORDER BY bucket DESC LIMIT 1", margs).fetchone()
+            part["asn"] = row[0] if row else None
+            pcond, pmore = _focus_cond(focus, "pair_stats")
+            part["agents"] = _rows(conn, f"""
+                SELECT n.ua ua, n.name agent, g.verdict verdict, g.reason reason,
+                       g.reqs reqs, g.bytes bytes, g.e4 e4, g.e5 e5
+                FROM (SELECT agent, verdict, reason, {counts} FROM pair_stats WHERE {where} AND {pcond}
+                      GROUP BY agent, verdict, reason ORDER BY reqs DESC LIMIT ?) g
+                LEFT JOIN agent_names n ON n.agent=g.agent ORDER BY g.reqs DESC""", args + pmore + (limit,))
+        part["all"] = _origin_total(conn, site, since)
+        return part
+    except sqlite3.OperationalError:
+        # A database from before this was kept, that has had no packet since.
+        return None
+    finally:
+        conn.close()
+
+
+def _add_fields(total: dict, row: dict) -> None:
+    for name in _ORIGIN_FIELDS:
+        total[name] = total.get(name, 0) + (row.get(name) or 0)
+
+
+def _summary(row: dict) -> dict:
+    """One row of counters, with the figures worked out that people read."""
+    out = {name: row.get(name, 0) for name in _ORIGIN_FIELDS if name != "dur"}
+    out["avg_ms"] = round(row.get("dur", 0) / max(1, out["reqs"]) / 1000.0, 2)
+    out["score"] = round(type_score(out), 3)
+    return out
+
+
+def focus_activity(clients: list[tuple[str, str, str]], site: str, range_key: str, now: float,
+                   focus: Focus, top_n: int, ipdata) -> dict:
+    """The activity of one origin or user agent. clients is [(id, name, database path)]."""
+    res = RANGES[range_key][2]
+    step = st.FINE if res == st.RES_FINE else st.DAY
+    since, _where, _args = _scope(site, range_key, now)
+    parts = list(_pool.map(lambda c: _focus_part(c[2], site, range_key, now, focus, top_n * 4), clients))
+
+    buckets: dict[int, dict] = {}
+    sites: dict[str, dict] = {}
+    agents: dict[tuple, dict] = {}
+    machines: list[dict] = []
+    total: dict = {}
+    all_reqs = all_bytes = 0
+    asn = None
+    for (client_id, name, _path), part in zip(clients, parts):
+        if part is None:
+            continue
+        all_reqs += part["all"][0]
+        all_bytes += part["all"][1]
+        if part["asn"] is not None:
+            asn = part["asn"]
+        here: dict = {}
+        for row in part["buckets"]:
+            _add_fields(buckets.setdefault(row["bucket"], {}), row)
+            _add_fields(here, row)
+        if here.get("reqs"):
+            _add_fields(total, here)
+            machines.append({"client": client_id, "name": name, **_summary(here)})
+        for row in part["sites"]:
+            _add_fields(sites.setdefault(row["site"], {}), row)
+        for row in part["agents"]:
+            have = agents.setdefault((row["ua"], row["verdict"], row["reason"]), dict(row, reqs=0, bytes=0, e4=0, e5=0))
+            for name in ("reqs", "bytes", "e4", "e5"):
+                have[name] += row[name] or 0
+
+    stamps = list(range(since, int(now) + 1, step))
+    series: dict[str, list] = {name: [] for name in ("reqs", "rpm", "bps", "e4pm", "e5pm", "avg_ms")}
+    for name in VERDICT_KEYS:
+        series["v_" + name] = []
+    for stamp in stamps:
+        row = buckets.get(stamp, {})
+        # The step that is still filling is measured against the time it has had.
+        minutes = max(60.0, min(step, now - stamp)) / 60.0
+        reqs = row.get("reqs", 0)
+        series["reqs"].append(reqs)
+        series["rpm"].append(round(reqs / minutes, 3))
+        series["bps"].append(round(row.get("bytes", 0) / (minutes * 60.0), 1))
+        series["e4pm"].append(round(row.get("e4", 0) / minutes, 3))
+        series["e5pm"].append(round(row.get("e5", 0) / minutes, 3))
+        series["avg_ms"].append(round(row["dur"] / reqs / 1000.0, 2) if reqs else None)
+        for name in VERDICT_KEYS:
+            series["v_" + name].append(round(row.get(name, 0) / minutes, 3))
+
+    agent_rows = []
+    for row in sorted(agents.values(), key=lambda r: -r["reqs"])[:top_n]:
+        reason = row.pop("reason")
+        row["verdict"] = VERDICT_KEYS[row["verdict"]]
+        row["reason"] = ua.REASONS[reason][1] if 0 <= reason < len(ua.REASONS) else ""
+        agent_rows.append(row)
+
+    about: dict[str, Any] = {}
+    if focus.kind == "ip":
+        asn, prefix = ipdata.lookup(focus.key)
+        about.update(prefix=prefix, block=address_block(focus.key), known=ipdata.known_host(focus.key))
+    elif focus.kind == "asn":
+        asn = focus.key
+    elif focus.kind == "ua" and agent_rows:
+        about["agent"] = agent_rows[0]["agent"]
+    if focus.kind not in AGENT_KINDS and asn is not None:
+        about.update(asn=asn, as_name=ipdata.as_name(asn))
+
+    machines.sort(key=lambda r: -r["reqs"])
+    site_rows = [{"site": name, **_summary(row)} for name, row in sites.items()]
+    site_rows.sort(key=lambda r: -r["reqs"])
+    return {
+        "focus": focus.text, "kind": focus.kind, "key": focus.key, "about": about,
+        "range": range_key, "since": since, "from": since, "to": int(now), "step": step,
+        "t": stamps, "series": series,
+        "totals": _summary(total) if total else None,
+        "all": {"reqs": all_reqs, "bytes": all_bytes},
+        "sites": site_rows[:top_n], "machines": machines[:top_n * 4], "agents": agent_rows,
+    }

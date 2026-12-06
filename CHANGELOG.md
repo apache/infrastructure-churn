@@ -83,7 +83,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 
 - `tools/genlog.py` writes realistic access logs for trying Churn out, including a
   flooding address and a group of clients with faked user agents.
-- A pytest suite (75 tests) covering signing, log following, tallying, the path from
+- A pytest suite (100 tests) covering signing, log following, tallying, the path from
   a log line to a dashboard query, detection, the registry, the client's restart
   behaviour and the web layer's access rules. It uses no network.
 - Fixed while writing the tests: a complete log line longer than `max_line_bytes`
@@ -149,3 +149,28 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   when it has gone quiet, marked as having no requests in the period. This also
   takes the names the old Host header fallback left behind out of the menu once
   their last request is older than the period, without waiting for them to expire.
+
+### Looking at one origin or one user agent
+
+- Every network, prefix, address and block in the origin lists, every user agent in
+  the user agent lists and the origin of every finding has a looking glass. Clicking
+  it narrows the Fleet or Machine view to that one thing: its totals, its activity
+  over time, the sites or machines it was seen on, and for a network, prefix or
+  block the prefixes and addresses it is made of.
+- The filter is shown next to the Machine and Site menus with a × to clear it, and
+  it is part of the page address.
+- To make the filter worth having, the server now records which user agent each
+  address sent. A filtered origin lists its user agents, and a filtered user agent
+  lists the networks, prefixes and addresses that send it. A user agent can be
+  looked at as one exact string or as everything read as the same agent.
+- New settings `tables.keep_pairs_per_bucket` (500) and `tables.keep_pairs_per_day`
+  (5000) bound how many of those pairs a closed period keeps. On top of them the
+  three busiest pairs of every address and user agent still in the top lists stay.
+  Expect each machine's file to grow; by how much has not been measured.
+- Error responses and processing time are now counted per user agent as well.
+- Existing data files get the new tables and columns the first time the server
+  stores a packet for that machine. Nothing is recorded backwards: for the time
+  before the upgrade a filtered page has no user agents per origin, no origins per
+  user agent, and no errors or processing time per user agent.
+- New API routes behind the same root-only login: `/api/focus`, and a `focus`
+  parameter on `/api/origins`.

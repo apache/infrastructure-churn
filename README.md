@@ -490,6 +490,15 @@ kept for 30 days. Once a bucket has closed it is trimmed to its busiest entries,
 the long tail of addresses that came by once does not accumulate for a month. The
 sizes are in the `tables` section of `server.yaml`.
 
+One more list is kept the same way: which user agent each address sent. It is what
+the looking glass in the dashboard draws on (see
+[Looking at one origin or one user agent](#looking-at-one-origin-or-one-user-agent)).
+There are many more such pairs than there are addresses, so a closed bucket keeps
+its busiest pairs (`keep_pairs_per_bucket`, `keep_pairs_per_day`) and, on top of
+those, the three busiest of every address and of every user agent that is still in
+the top lists. That way anything the dashboard lists has something to show when
+you zoom in on it.
+
 Two details about the numbers:
 
 - **Unique clients** is an estimate once there are more than 48 distinct addresses
@@ -703,6 +712,55 @@ across the page, split into the kinds of client by their share of the period. A
 switch chooses whether the shares are of all requests or of the traffic sent, and
 the figures are written out underneath.
 
+### Looking at one origin or one user agent
+
+Next to every network, prefix, address and block in the origin lists, next to every
+user agent in the user agent lists, and next to the origin of every finding, there
+is a small looking glass. Click it and the page shows that one thing only. What you
+are looking at appears as a filter at the top, beside the Machine and Site menus;
+the × on it, or "Show everything again", brings the normal page back. The filter is
+part of the page address, so a filtered page can be bookmarked or passed on.
+
+The filter works together with the other choices at the top. On the Machine view it
+shows what the origin or user agent did on that machine, on the chosen site if one
+is selected, in the chosen period. On the Fleet view it shows the same across all
+machines, with a list of the machines that saw it; clicking one of those opens that
+machine with the filter still on. A finding's looking glass opens the machine the
+finding is from.
+
+What the filtered page shows:
+
+- Its requests, traffic, share of errors, average processing time and share of
+  faked user agents in the period, and what part of all requests and traffic it was.
+- The same over time: requests per minute, requests by client type, errors, traffic
+  and processing time.
+- For a network, its prefixes and addresses. For a prefix or a block, its
+  addresses. These are the usual origin lists, narrowed down, and can be put in
+  order the same way.
+- For an origin, the user agents it sent, each with its kind and, if it was judged
+  to be faked, why.
+- For a user agent, the networks, prefixes and addresses that sent it. A user agent
+  can be looked at as one exact string, or as everything Churn reads as the same
+  agent ("Chrome 126", "Googlebot"); in that case the exact strings are listed too.
+- The sites it asked for, or on the Fleet view the machines it turned up on.
+
+Everything on the filtered page has a looking glass of its own, so you can move
+from an address to its prefix or network, from there to one of the user agents it
+sent, and on to whoever else sends that user agent.
+
+Three things to know about the figures:
+
+- They come from the top lists, not from the five-second data behind the other
+  charts. The charts are therefore in 10-minute steps, or in whole days for "7 d"
+  and "30 d", and the step that is still filling is measured against the time it
+  has had so far.
+- Only what was among the busiest of a period is kept once the period has closed.
+  An origin or user agent that was small at the time has gaps, and the lists of
+  user agents per origin, or origins per user agent, can add up to less than the
+  total shown above them.
+- Paths, status codes and countries are not recorded per origin or per user agent,
+  so the filtered page has no list of what an address asked for.
+
 ## Security
 
 A summary of what protects what:
@@ -876,6 +934,12 @@ advance.
   rearranges what was kept; it cannot bring back an origin that was too quiet to be
   kept. What is kept is chosen by requests, by bytes and by faked requests, so a
   quiet address with nothing but errors may be missing from the order of errors.
+- **A filtered page is only as good as the top lists.** Zooming in on an origin or a
+  user agent shows what the top lists kept about it, in their 10-minute and daily
+  steps. Which user agent an address sent has only been recorded since the server
+  was upgraded to keep it, and errors and processing time per user agent likewise;
+  for the time before, those parts of a filtered page are empty or too low. What a
+  single address asked for (paths, status codes) is not recorded at all.
 - **Across the fleet, an origin has to stand out somewhere.** For the fleet-wide
   origin lists every machine first names its own front-runners in the order asked
   for, eight times as many as the list shows (200 with the default `tables.top_n`

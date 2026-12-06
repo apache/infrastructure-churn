@@ -86,6 +86,11 @@ tables:
   keep_nets_per_site: 300
   keep_agents_per_site: 150
   keep_dims_per_site: 100
+  # Which user agent each address sent, for zooming in on one origin or one user
+  # agent. Per 10-minute period and per day; a few more are kept on top of this for
+  # every address and user agent that is in the lists.
+  keep_pairs_per_bucket: 500
+  keep_pairs_per_day: 5000
 
 # What makes an origin show up under Findings. All rates are averages over the
 # window, per machine.

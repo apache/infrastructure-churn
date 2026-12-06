@@ -149,6 +149,14 @@ class Server:
             quart.abort(400, "unknown range")
         return key
 
+    @staticmethod
+    def _focus() -> queries.Focus | None:
+        """The origin or user agent the dashboard is zoomed in on, if any."""
+        try:
+            return queries.parse_focus(quart.request.args.get("focus", ""))
+        except ValueError:
+            quart.abort(400, "unknown filter")
+
     # -- the application -----------------------------------------------------------
 
     def _build(self):  # noqa: C901 - one long list of routes
@@ -418,6 +426,7 @@ class Server:
                 quart.abort(400, "unknown level")
             if sort not in queries.ORIGIN_SORTS or order not in ("asc", "desc"):
                 quart.abort(400, "unknown sort order")
+            focus = self._focus()
             top_n = int(cfg.tables.top_n)
             now = time.time()
             if client_id == "all":
@@ -428,9 +437,34 @@ class Server:
                 paths = [server.pool.db_path(client_id)]
             ttl = max(10.0, queries.ttl_for(range_key)) * (3 if client_id == "all" else 1)
             data = await asyncio.to_thread(
-                queries.cache.get, ("origins", client_id, site, range_key, level, sort, order), ttl,
+                queries.cache.get, ("origins", client_id, site, range_key, level, sort, order, focus), ttl,
                 lambda: queries.origins(paths, site, range_key, now, level, sort, order == "desc", top_n,
-                                        server.ipdata))
+                                        server.ipdata, focus))
+            return quart.jsonify(data)
+
+        @app.route("/api/focus")
+        @root_only
+        async def focus_activity():
+            """Everything about one origin or one user agent: the zoomed-in view."""
+            range_key = self._range()
+            args = quart.request.args
+            client_id = args.get("client", "all")
+            site = args.get("site", "")[:120]
+            focus = self._focus()
+            if focus is None:
+                quart.abort(400, "no filter given")
+            top_n = int(cfg.tables.top_n)
+            now = time.time()
+            if client_id == "all":
+                clients = self._client_rows()
+                site = ""
+            else:
+                record = self._resolve_client(client_id)
+                clients = [(client_id, reg.display_name(record), server.pool.db_path(client_id))]
+            ttl = max(10.0, queries.ttl_for(range_key)) * (3 if client_id == "all" else 1)
+            data = await asyncio.to_thread(
+                queries.cache.get, ("focus", client_id, site, range_key, focus), ttl,
+                lambda: queries.focus_activity(clients, site, range_key, now, focus, top_n, server.ipdata))
             return quart.jsonify(data)
 
         @app.route("/api/sites")

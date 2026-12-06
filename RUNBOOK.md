@@ -528,7 +528,11 @@ The Clients tab lists the size of each machine's file. Options, mildest first:
    are the `.sqlite` files in `/opt/churn/data/clients/` whose id no longer appears
    in the Clients tab (hover over a fingerprint to see the full id).
 3. Shorten `retention`, or lower the `tables.keep_*` settings, which bound how many
-   addresses, networks and user agents are remembered per closed period.
+   addresses, networks and user agents are remembered per closed period. The largest
+   of these lists is usually the one behind the dashboard's looking glass, which
+   user agent each address sent: `keep_pairs_per_bucket` and `keep_pairs_per_day`.
+   Lowering them makes a filtered page show fewer user agents per address, and
+   nothing else.
 4. Give freed space back to the file system. SQLite reuses freed pages but does not
    shrink the file by itself:
 
@@ -651,6 +655,23 @@ for "15 min". Pick a longer period and it is there again. If it is missing from
 "30 d" as well, the server has not received a request for it in 30 days, or its log
 is not among the files the client follows (see "System charts are there, but no
 requests").
+
+### A filtered page shows less than expected
+
+After clicking a looking glass, the page is drawn from the top lists, and those keep
+only the busiest entries of every closed period.
+
+- The lists of user agents (for an origin) or of origins (for a user agent) add up
+  to less than the total at the top: normal. Only the busiest combinations of
+  address and user agent are kept. Raise `tables.keep_pairs_per_bucket` and
+  `tables.keep_pairs_per_day` if you want more of them, at the cost of disk space.
+- Those lists are empty for older days: which user agent an address sent has been
+  recorded since the server version that introduced the looking glass. A machine's
+  file gets the new tables the first time the server stores a packet from it after
+  the upgrade; nothing has to be done by hand.
+- The charts have gaps: the origin or user agent was too small in those periods to
+  be kept. The totals of the machine still include its requests.
+- There is no list of paths: what a single address asked for is not recorded.
 
 ### Numbers look too low on a very busy machine
 

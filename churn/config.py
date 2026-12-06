@@ -114,6 +114,8 @@ SERVER_DEFAULTS: dict = {
         "keep_nets_per_site": 300,
         "keep_agents_per_site": 150,
         "keep_dims_per_site": 100,
+        "keep_pairs_per_bucket": 500,
+        "keep_pairs_per_day": 5000,
     },
     "detection": {
         "enabled": True,

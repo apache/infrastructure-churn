@@ -25,6 +25,11 @@
       <select id="pick-client"><option value="all">All machines</option></select></label>
     <label class="pick" id="pick-site-wrap" hidden><span class="filter-label">Site</span>
       <select id="pick-site"><option value="">All sites</option></select></label>
+    <span class="chip" id="focus-chip" hidden>
+      <span class="filter-label" id="focus-chip-kind">Only</span>
+      <span class="chip-text" id="focus-chip-text"></span>
+      <button type="button" class="chip-x" id="focus-clear" aria-label="Clear this filter" title="Clear this filter">&times;</button>
+    </span>
     <span class="filter-label">Period</span>
     <div class="seg" id="range">
       <button type="button" data-range="15m">15 min</button>
@@ -55,6 +60,26 @@
     Development login is on: nobody is asked to sign in and everyone is treated as root. Never run a real server like this.
   </div>
   <div class="banner error" id="error-banner" hidden></div>
+
+  <!-- ====================================== one origin or user agent only -->
+  <!-- Shown in place of the Fleet or Machine view while a filter is set. -->
+  <section id="focus-view" hidden>
+    <div class="focus-head">
+      <h2 id="focus-title"></h2>
+      <button type="button" class="btn" id="focus-back">Show everything again</button>
+    </div>
+    <p class="section-note" id="focus-about"></p>
+    <p class="section-note" id="focus-note"></p>
+    <div class="tiles-row" id="focus-tiles"></div>
+    <div class="grid three" id="focus-charts"></div>
+    <div id="focus-origin-section">
+      <h2 id="focus-origin-head"></h2>
+      <div class="legend origin-legend" id="focus-origin-legend"></div>
+      <div class="grid tables origins" id="focus-origins"></div>
+    </div>
+    <h2 id="focus-more-head"></h2>
+    <div class="grid tables" id="focus-tables"></div>
+  </section>
 
   <!-- ============================================================== fleet -->
   <section id="view-fleet" class="view">
@@ -97,14 +122,16 @@
         or <strong>Client types</strong> to put a list in that order, and once more to turn the order around. For client types
         every origin gets a score: a browser request counts +1, a tool or script 0, a bot &minus;0.5 and a faked user agent
         &minus;1, and the sum is divided by the origin's requests. The lowest scores come first. In the order of errors and of
-        client types, origins with only a few requests are left out, because one failed request out of two says very little.</p>
+        client types, origins with only a few requests are left out, because one failed request out of two says very little.
+        The looking glass in front of a name shows that one origin only.</p>
       <div class="legend origin-legend" id="origin-legend"></div>
       <div class="grid tables origins" id="origin-tables"></div>
 
       <h2 id="h-agents">User agents</h2>
       <p class="section-note">Every request is sorted into one of five kinds: a real <strong>browser</strong>, a
         <strong>bot</strong> that says what it is, a <strong>tool</strong> or script, a <strong>faked</strong> user agent
-        (it claims to be a browser or a well-known crawler, and something contradicts that), or <strong>other</strong>.</p>
+        (it claims to be a browser or a well-known crawler, and something contradicts that), or <strong>other</strong>.
+        The looking glass in front of a user agent shows that one only, and who sends it.</p>
       <div id="agent-share"></div>
       <div class="grid three" id="agent-charts"></div>
       <div class="grid tables chart-gap" id="agent-tables"></div>
@@ -125,7 +152,8 @@
     </div>
     <p class="section-note">An origin is listed here when it sends unusually many requests or bytes, takes an outsized
       share of a machine's traffic, sends many requests with a faked user agent, or gets almost nothing but errors back.
-      A finding closes by itself once the origin has been quiet for a while.</p>
+      A finding closes by itself once the origin has been quiet for a while. The looking glass in front of an origin
+      opens its machine and shows that origin only.</p>
     <article class="card wide"><div class="table-wrap" id="findings-table"></div></article>
   </section>
 
