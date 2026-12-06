@@ -132,8 +132,12 @@ SERVER_DEFAULTS: dict = {
         "share_of_requests": {"ip": 0.10, "prefix": 0.20, "asn": 0.35},
         "share_min_total": 1000,     # ignore shares when the machine saw fewer requests
         "share_min_requests": 200,   # ...or the origin made fewer than this
-        "median_multiple": 20,       # an IP this many times busier than the median IP
-        "median_min_requests": 200,
+        # Comparison with a busy, ordinary address: the one at this percentile of all
+        # addresses by requests. (The median will not do: it is nearly always 1.)
+        "typical_percentile": 95,
+        "typical_multiple": 10,      # an IP this many times busier than that address
+        "typical_floor": 5,          # no comparison if that address sent fewer requests than this
+        "typical_min_requests": 200,
         "faked_min_requests": 50,
         "error_ratio": 0.8,          # mostly 4xx responses: probing or a broken scraper
         "error_min_requests": 200,

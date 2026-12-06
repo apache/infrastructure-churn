@@ -606,13 +606,27 @@ every address, prefix and AS against these rules:
 | high requests | more requests per minute than the limit | 300 per address, 1200 per prefix, 3000 per AS |
 | high traffic | more megabytes per minute than the limit | 200 / 500 / 1000 |
 | outsized share | one origin takes more than its share of all requests | 10 % / 20 % / 35 % |
-| far above typical | an address is many times busier than the median address | 20 times |
+| far above typical | an address is many times busier than a busy, ordinary address | 10 times the 95th-percentile address |
 | faked agent | many requests with a faked user agent | 50 requests |
 | mostly errors | nearly everything it asked for was answered with a 4xx | 80 % of at least 200 |
 
 The first two are fixed limits. The next two compare an origin with everyone else on
 the same machine at the same time, so they adapt to how busy the machine is; they
 only apply above a minimum volume so that a quiet site does not produce noise.
+
+"Far above typical" needs a word on what typical means. It is not the median
+address and not the average. Most addresses visit a web server once in ten minutes,
+so the median is 1, and "many times the median" would just be a fixed number of
+requests in disguise. The average is dragged up by the very addresses the rule is
+looking for. The rule therefore takes the address at the 95th percentile, the one
+that sent more requests than 19 out of 20 others, as its idea of a busy but
+ordinary visitor, and flags an address that sent ten times as much (and at least
+200 requests). A finding then reads "25 times as busy as a busy address here: 95%
+of addresses sent 12 requests or fewer". On a machine where even that address sent
+fewer than 5 requests there is nothing sensible to compare with, and the rule stays
+silent; the fixed limits and the share rule still watch such a machine. The four
+numbers are `typical_percentile`, `typical_multiple`, `typical_min_requests` and
+`typical_floor` in the `detection` section.
 
 A finding is a **notice** when only "faked agent" or "mostly errors" fired, a
 **warning** when one of the volume rules fired, and **critical** when a volume rule

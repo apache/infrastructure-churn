@@ -7,13 +7,20 @@ systems. An origin is flagged when any of these holds:
   high_requests      more requests per minute than the configured limit
   high_traffic       more megabytes per minute than the configured limit
   outsized_share     it accounts for an outsized share of all the machine's requests
-  far_above_typical  an address many times busier than the median address
+  far_above_typical  an address many times busier than a busy, ordinary address
   faked_agent        many requests with a user agent that is contradicted
   mostly_errors      nearly everything it asks for is answered with a 4xx
 
 The first two are absolute and suit busy machines. The next two compare an origin
 with its neighbours, which is what catches a quiet site being hammered at a rate
 that would be unremarkable elsewhere.
+
+"A busy, ordinary address" is the one at a high percentile of all addresses, the
+95th unless configured otherwise: the address that sent more than 19 out of 20
+others. The median is no use for this. Most addresses visit a web server once in
+ten minutes, so the median is 1 and "many times the median" is simply a fixed
+number of requests. The mean is no better: it is pulled up by the very addresses
+the rule is meant to catch.
 
 One finding is kept per origin, listing every rule it tripped. It stays active for
 as long as the origin keeps tripping a rule and is closed after a quiet spell.
@@ -25,6 +32,7 @@ import json
 import logging
 
 from . import asn as asnmod
+from . import sketch as sk
 from . import store as st
 
 log = logging.getLogger("churn.server.detect")
@@ -41,7 +49,39 @@ LEVELS = ("ip", "prefix", "asn")
 SEVERITIES = ("notice", "warning", "critical")
 
 
-def _rules_for(level: str, row: dict, cfg, total_requests: int, minutes: float, median: float) -> list[dict]:
+def _typical(conn, since: int, percentile: float) -> float:
+    """How many requests the address at this percentile sent: busier than that share of all addresses.
+
+    The address list cannot be taken at face value here. A 10-minute bucket that has
+    closed holds only its busiest addresses, so right after a bucket closes the list
+    is all heavy hitters and its 95th percentile is far too high. The points do
+    count every address (as a sketch), so the number of addresses comes from there.
+    The addresses missing from the list are the quiet ones, which means the busy end
+    is complete, and the address looked for is found by counting down from the top.
+
+    Should it be among those that were dropped, the least busy address still listed
+    is used. That is too high rather than too low, which errs on the side of fewer
+    findings.
+    """
+    listed = conn.execute("SELECT COUNT(DISTINCT ip) FROM ip_stats WHERE res=? AND bucket>=?",
+                          (st.RES_FINE, since)).fetchone()[0]
+    if not listed:
+        return 0.0
+    seen = sk.Sketch()
+    for (data,) in conn.execute("SELECT data FROM points WHERE tier=? AND site='' AND ts>=?", (st.TIER_TEN, since)):
+        try:
+            seen.merge(sk.Sketch.load(json.loads(data).get("u")))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    everyone = max(listed, seen.count())
+    busier = int(everyone * (100.0 - min(100.0, max(0.0, percentile))) / 100.0)
+    row = conn.execute(
+        "SELECT SUM(reqs) r FROM ip_stats WHERE res=? AND bucket>=? GROUP BY ip ORDER BY r DESC LIMIT 1 OFFSET ?",
+        (st.RES_FINE, since, min(busier, listed - 1))).fetchone()
+    return float(row[0]) if row else 0.0
+
+
+def _rules_for(level: str, row: dict, cfg, total_requests: int, minutes: float, typical: float) -> list[dict]:
     """Every rule this origin trips, each with a sentence saying why."""
     hits = []
     requests, nbytes = row["reqs"], row["bytes"]
@@ -62,12 +102,15 @@ def _rules_for(level: str, row: dict, cfg, total_requests: int, minutes: float, 
         share = requests / total_requests
         hits.append({"rule": "outsized_share", "factor": share / share_limit,
                      "text": f"{share:.0%} of all requests to this machine (limit {share_limit:.0%})"})
-    multiple = float(cfg.median_multiple)
-    if (level == "ip" and multiple > 0 and median > 0 and requests >= int(cfg.median_min_requests)
-            and requests >= multiple * median):
-        hits.append({"rule": "far_above_typical", "factor": requests / (multiple * median),
-                     "text": f"{requests / median:,.0f} times as busy as the typical address here, "
-                             f"which sent {median:,.0f} request{'' if round(median) == 1 else 's'}"})
+    # Compared with a busy, ordinary address. On a machine where even that address
+    # sent only a handful of requests there is nothing to compare with, and the rule
+    # keeps quiet rather than call everything "hundreds of times as busy".
+    multiple = float(cfg.typical_multiple)
+    if (level == "ip" and multiple > 0 and typical >= max(1.0, float(cfg.typical_floor))
+            and requests >= int(cfg.typical_min_requests) and requests >= multiple * typical):
+        hits.append({"rule": "far_above_typical", "factor": requests / (multiple * typical),
+                     "text": f"{requests / typical:,.0f} times as busy as a busy address here: "
+                             f"{float(cfg.typical_percentile):g}% of addresses sent {typical:,.0f} requests or fewer"})
     if level != "asn" and row["fake"] >= int(cfg.faked_min_requests):
         hits.append({"rule": "faked_agent", "factor": 1.0,
                      "text": f"{row['fake']:,} requests with a faked user agent"})
@@ -103,18 +146,11 @@ def evaluate(store: st.ClientStore, cfg, ipdata: asnmod.IPData, now: float) -> l
     if not total_requests:
         _resolve(conn, rules, now)
         return []
-    # The median address, for the "far above typical" rule.
-    count = conn.execute("SELECT COUNT(DISTINCT ip) FROM ip_stats WHERE res=? AND bucket>=?",
-                         (st.RES_FINE, since)).fetchone()[0]
-    median = 0.0
-    if count:
-        row = conn.execute(
-            "SELECT SUM(reqs) r FROM ip_stats WHERE res=? AND bucket>=? GROUP BY ip ORDER BY r LIMIT 1 OFFSET ?",
-            (st.RES_FINE, since, count // 2)).fetchone()
-        median = float(row[0]) if row else 0.0
+    # What a busy, ordinary address sent, for the "far above typical" rule.
+    typical = _typical(conn, since, float(rules.typical_percentile))
 
     # Nothing with fewer requests than this can trip any rule, so don't fetch it.
-    floor = max(1, min(int(rules.share_min_requests), int(rules.median_min_requests),
+    floor = max(1, min(int(rules.share_min_requests), int(rules.typical_min_requests),
                        int(rules.faked_min_requests), int(rules.error_min_requests)))
     columns = "SUM(reqs) r, SUM(bytes), SUM(e4), SUM(e5), SUM(fake), SUM(bot)"
     candidates: list[tuple[str, str, dict]] = []
@@ -149,7 +185,7 @@ def evaluate(store: st.ClientStore, cfg, ipdata: asnmod.IPData, now: float) -> l
         known = ipdata.known_host(key) if level == "ip" else ""
         if known and exempt_known:
             continue
-        hits = _rules_for(level, row, rules, total_requests, minutes, median)
+        hits = _rules_for(level, row, rules, total_requests, minutes, typical)
         if not hits:
             continue
         if level == "prefix" and row["reqs"] <= 1.25 * covered_prefix.get(key, 0):

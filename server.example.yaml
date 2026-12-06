@@ -110,8 +110,13 @@ detection:
   share_of_requests: {ip: 0.10, prefix: 0.20, asn: 0.35}
   share_min_total: 1000       # shares mean nothing on a machine this quiet
   share_min_requests: 200     # ...or for an origin this small
-  median_multiple: 20         # an address this many times busier than the typical one
-  median_min_requests: 200
+  # An address compared with a busy, ordinary one: the address that sent more than
+  # 95 % of the others in the window. (Not the median: most addresses come by once,
+  # so the median is 1 and says nothing.)
+  typical_percentile: 95
+  typical_multiple: 10        # this many times busier than that address
+  typical_floor: 5            # no comparison when that address sent fewer requests than this
+  typical_min_requests: 200   # ...or for an address this small
   faked_min_requests: 50      # requests with a faked user agent
   error_ratio: 0.8            # this share of 4xx answers looks like probing
   error_min_requests: 200

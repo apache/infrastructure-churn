@@ -174,7 +174,10 @@ def test_a_flooding_address_becomes_a_finding_and_later_closes(client_cfg, serve
     by_key = {(f["level"], f["key"]): f for f in new}
     flood = by_key[("ip", "203.0.113.99")]
     fired = {hit["rule"] for hit in flood["details"]["rules"]}
-    assert {"high_requests", "outsized_share", "far_above_typical"} <= fired
+    assert {"high_requests", "outsized_share"} <= fired
+    # Every other address here sent one request. That is nothing to measure against,
+    # so the comparison with other addresses keeps out of it.
+    assert "far_above_typical" not in fired
     assert flood["severity"] in ("warning", "critical")
     assert not any(key.startswith("192.0.2.") for level, key in by_key if level == "ip")
 
@@ -187,6 +190,70 @@ def test_a_flooding_address_becomes_a_finding_and_later_closes(client_cfg, serve
     detect.evaluate(s, server_cfg, ipdata, later)
     assert not queries.findings(path, True)
     assert any(f["key"] == "203.0.113.99" for f in queries.findings(path, False))
+
+
+def test_an_address_is_measured_against_a_busy_ordinary_one_not_the_median(client_cfg, server_cfg, ipdata, db):
+    s, _ = db
+    rules = server_cfg.detection
+    rules.typical_min_requests = 50
+    now = time.time()
+    # Eighty addresses that came by once, twenty regulars with a dozen requests each,
+    # one address with 100 requests and one with 300. The median address sent 1.
+    lines = [log_line(now - 2, ip=f"192.0.2.{i}") for i in range(1, 81)]
+    lines += [log_line(now - 2, ip=f"198.51.100.{i}") for i in range(1, 21) for _ in range(12)]
+    lines += [log_line(now - 2, ip="203.0.113.50") for _ in range(100)]
+    lines += [log_line(now - 2, ip="203.0.113.99") for _ in range(300)]
+    store_lines(s, client_cfg, lines, now)
+
+    (finding,) = detect.evaluate(s, server_cfg, ipdata, now)
+    assert (finding["level"], finding["key"], finding["severity"]) == ("ip", "203.0.113.99", "warning")
+    (hit,) = finding["details"]["rules"]
+    # 95 % of the addresses sent 12 requests or fewer; 300 is 25 times that. The
+    # address with 100 requests is 8 times a regular, which is under the limit of 10.
+    assert hit == {"rule": "far_above_typical",
+                   "text": "25 times as busy as a busy address here: 95% of addresses sent 12 requests or fewer"}
+
+
+def test_on_a_machine_where_nobody_is_busy_there_is_nothing_to_compare_with(client_cfg, server_cfg, ipdata, db):
+    s, _ = db
+    now = time.time()
+    lines = [log_line(now - 2, ip=f"192.0.2.{i}") for i in range(1, 201) for _ in range(1 + i % 2)]
+    lines += [log_line(now - 2, ip="203.0.113.99") for _ in range(250)]
+    store_lines(s, client_cfg, lines, now)
+    # 250 requests where a busy address sends two is not "125 times as busy": it is
+    # a quiet machine. The fixed limits and the share rule are what watch those.
+    assert detect.evaluate(s, server_cfg, ipdata, now) == []
+    server_cfg.detection.typical_floor = 1
+    (finding,) = detect.evaluate(s, server_cfg, ipdata, now)
+    assert finding["details"]["rules"][0]["text"].startswith("125 times as busy")
+
+
+def test_the_busy_ordinary_address_is_found_even_after_the_quiet_ones_were_dropped(client_cfg, server_cfg, ipdata, db):
+    s, _ = db
+    server_cfg.tables.keep_ips_per_bucket = 20
+    server_cfg.tables.keep_ips_per_site = 5
+    boundary = int(time.time()) // 600 * 600
+    now = boundary + 120                    # two minutes into a 10-minute period...
+    then = boundary - 300                   # ...and everything happened in the one before
+    lines = [log_line(then, ip=f"192.0.{i // 200}.{i % 200 + 1}") for i in range(400)]
+    lines += [log_line(then, ip=f"198.51.100.{i}") for i in range(1, 16) for _ in range(10)]
+    lines += [log_line(then, ip="203.0.113.99") for _ in range(500)]
+    for seq, packet in enumerate(packets_from(client_cfg, lines, force_late=True), 1):
+        s.ingest(packet, seq, now)
+    s.flush()
+    since = boundary - 600
+    listed = "SELECT COUNT(DISTINCT ip) FROM ip_stats WHERE res=0"
+    assert s.conn.execute(listed).fetchone()[0] == 416
+    assert detect._typical(s.conn, since, 95) == 1
+    # The period has closed, and only its busiest addresses are still listed: the
+    # flooder, the fifteen regulars and a few others. Going by that list alone, the
+    # 95th percentile would be a regular with 10 requests.
+    s.maintain(now)
+    assert s.conn.execute(listed).fetchone()[0] <= 30
+    # But 416 addresses were counted, so the address looked for is the 21st from the
+    # top, and that one sent a single request.
+    assert detect._typical(s.conn, since, 95) == 1
+    assert detect._typical(s.conn, since, 99) == 10         # the busiest one in a hundred is a regular
 
 
 def test_a_crawler_name_from_the_wrong_network_is_counted_as_faked(client_cfg, ipdata, db):

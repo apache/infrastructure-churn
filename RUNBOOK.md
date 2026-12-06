@@ -369,6 +369,13 @@ section of `server.yaml`. Raise `requests_per_minute` if legitimate crawlers kee
 tripping it, or add their AS numbers to `exempt_asns`. Findings already on record
 are not re-judged; open ones close on their own once the rule stops firing.
 
+If "times as busy as a busy address here" fires too often, raise `typical_multiple`
+(how many times busier than the 95th-percentile address) or `typical_percentile`
+itself. These replace `median_multiple` and `median_min_requests`, which compared
+against the median address and so, in practice, against a single request. A
+`server.yaml` that still has the old two names starts fine: they are reported as
+unknown settings in the journal and the new defaults apply.
+
 **Sending findings to a chat channel.** Set `webhook.url` to an incoming-webhook
 address. The server needs outbound HTTPS to that host.
 

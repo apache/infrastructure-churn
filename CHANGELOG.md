@@ -83,7 +83,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 
 - `tools/genlog.py` writes realistic access logs for trying Churn out, including a
   flooding address and a group of clients with faked user agents.
-- A pytest suite (105 tests) covering signing, log following, tallying, the path from
+- A pytest suite (108 tests) covering signing, log following, tallying, the path from
   a log line to a dashboard query, detection, the registry, the client's restart
   behaviour and the web layer's access rules. It uses no network.
 - Fixed while writing the tests: a complete log line longer than `max_line_bytes`
@@ -184,3 +184,20 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   address. The clients on the web servers have to be upgraded for the list to fill;
   an older client keeps working and its machines show an empty list. Packets get
   larger, and so does each machine's data file.
+
+### Findings
+
+- The "far above typical" rule no longer compares an address with the median
+  address. On a web server the median address sends one request, so the rule fired
+  for anything with 200 requests in the window and reported it as "345 times as
+  busy as the typical address here, which sent 1 request". It now compares with the
+  address at the 95th percentile and fires at ten times that; when even that
+  address sent fewer than 5 requests the rule stays silent. Findings read "25 times
+  as busy as a busy address here: 95% of addresses sent 12 requests or fewer".
+- The settings `detection.median_multiple` and `detection.median_min_requests` are
+  replaced by `typical_percentile` (95), `typical_multiple` (10),
+  `typical_min_requests` (200) and `typical_floor` (5). The old names are ignored
+  with a warning in the journal.
+- The number of addresses the percentile is taken over comes from the unique-client
+  count, not from the address list, which only holds the busiest addresses of a
+  closed period and would put the percentile far too high right after a period ends.
