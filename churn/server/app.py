@@ -436,9 +436,12 @@ class Server:
         @app.route("/api/sites")
         @root_only
         async def sites():
+            # Only the sites that had requests in the period being looked at.
             client_id = quart.request.args.get("client", "")
+            range_key = self._range()
             self._resolve_client(client_id)
-            return quart.jsonify(sites=await asyncio.to_thread(queries.sites, server.pool.db_path(client_id)))
+            return quart.jsonify(range=range_key, sites=await asyncio.to_thread(
+                queries.sites, server.pool.db_path(client_id), range_key, time.time()))
 
         def findings_data(client_id: str, active_only: bool) -> list[dict]:
             rows = []

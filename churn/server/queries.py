@@ -698,13 +698,25 @@ def finding_counts(path: str) -> dict:
         conn.close()
 
 
-def sites(path: str) -> list[dict]:
+def sites(path: str, range_key: str | None = None, now: float | None = None) -> list[dict]:
+    """The sites a machine has served, by name.
+
+    With a range, only those that had a request in that period. That is what the
+    dashboard's Site menu asks for: a name nobody has asked for lately would only be
+    in the way there, and picking it would show empty charts. A site's last_seen is
+    the time of its latest request, so comparing it to the start of the period is
+    all it takes.
+    """
     conn = connect(path)
     if conn is None:
         return []
+    since = 0
+    if range_key is not None:
+        since = int((time.time() if now is None else now) - RANGES[range_key][0])
     try:
         return [{"site": site, "first_seen": first, "last_seen": last} for site, first, last in
-                conn.execute("SELECT site, first_seen, last_seen FROM sites ORDER BY site")]
+                conn.execute("SELECT site, first_seen, last_seen FROM sites WHERE last_seen>=? ORDER BY site",
+                             (since,))]
     except sqlite3.Error:
         return []
     finally:

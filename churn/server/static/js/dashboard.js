@@ -716,14 +716,20 @@
   }
 
   async function loadSites() {
-    const data = await api(`api/sites?client=${state.client}`);
+    // The menu holds the sites that had requests in the chosen period, so it changes
+    // with the period. A site that is being looked at stays in it even when it has
+    // gone quiet, or the menu would no longer say what the page shows.
+    const client = state.client, range = state.range;
+    const data = await api(`api/sites?client=${client}&range=${range}`);
+    if (client !== state.client || range !== state.range) return;   // answered too late
     const picker = $('pick-site');
     picker.replaceChildren(h('option', { value: '', text: `All sites (${data.sites.length})` }),
       ...data.sites.map((s) => h('option', { value: s.site, text: s.site })));
     if (state.site && !data.sites.some((s) => s.site === state.site)) {
-      picker.append(h('option', { value: state.site, text: state.site }));
+      picker.append(h('option', { value: state.site, text: `${state.site} (no requests in this period)` }));
     }
     picker.value = state.site;
+    picker.title = `Sites with requests in ${RANGE_LABEL[range]}`;
   }
 
   async function loadMachineSeries() {

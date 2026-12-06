@@ -83,7 +83,7 @@ What changed in Churn, newest release first. Each commit adds its own lines here
 
 - `tools/genlog.py` writes realistic access logs for trying Churn out, including a
   flooding address and a group of clients with faked user agents.
-- A pytest suite (74 tests) covering signing, log following, tallying, the path from
+- A pytest suite (75 tests) covering signing, log following, tallying, the path from
   a log line to a dashboard query, detection, the registry, the client's restart
   behaviour and the web layer's access rules. It uses no network.
 - Fixed while writing the tests: a complete log line longer than `max_line_bytes`
@@ -144,3 +144,8 @@ What changed in Churn, newest release first. Each commit adds its own lines here
   the Host header when a line had no `servername`, which let every invented Host
   header become a site in the dashboard's Site menu. Such lines are now filed under
   `(no servername)`, and the client logs one warning per log file.
+- The Site menu only lists the sites that had requests in the period being looked
+  at, so it follows the Period buttons. A site that is selected stays in the menu
+  when it has gone quiet, marked as having no requests in the period. This also
+  takes the names the old Host header fallback left behind out of the menu once
+  their last request is older than the period, without waiting for them to expire.

@@ -125,6 +125,27 @@ def test_backfilled_minutes_land_at_their_own_time(client_cfg, db):
     assert queries.series(path, "", "6h", now)["totals"]["requests"] == 120    # but it is in the history
 
 
+def test_the_site_menu_only_holds_sites_that_had_requests_in_the_period(client_cfg, db):
+    s, path = db
+    now = time.time()
+    quiet = packets_from(client_cfg, [log_line(now - 3 * 3600 + i, site="quiet.example.org") for i in range(5)],
+                         force_late=True)
+    busy = packets_from(client_cfg, [log_line(now - 1) for _ in range(5)])
+    for seq, packet in enumerate(quiet + busy, 1):
+        s.ingest(packet, seq, now)
+    s.flush()
+
+    def menu(range_key):
+        return [row["site"] for row in queries.sites(path, range_key, now)]
+
+    # A site nobody asked for in the last hour is not offered for the last hour...
+    assert menu("15m") == menu("1h") == ["www.example.org"]
+    # ...but it is there again as soon as the period reaches back to its requests.
+    assert menu("6h") == menu("30d") == ["quiet.example.org", "www.example.org"]
+    # Asked without a period, the list is everything the machine is known to serve.
+    assert [row["site"] for row in queries.sites(path)] == ["quiet.example.org", "www.example.org"]
+
+
 def test_malformed_and_out_of_range_packets_are_refused(client_cfg, db):
     s, _ = db
     now = time.time()

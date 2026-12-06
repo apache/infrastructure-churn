@@ -633,10 +633,24 @@ there, and every invented name would become a site.
 ### The Site menu still lists names that are not sites
 
 Clients before this change used the Host header as the site name for lines without
-a `servername`. Names stored that way stay in the menu until 30 days
-(`retention.days`) have passed since they were last seen; nothing new is added to
-them once the client on that machine has been upgraded. The requests behind them
-are real and are part of the machine's totals.
+a `servername`. Nothing new is added to those names once the client on that machine
+has been upgraded, and the menu only lists sites that had requests in the period
+you are looking at. So they are gone from "1 h" an hour after the upgrade, from
+"24 h" a day after it, and so on; under "30 d" they stay until the server forgets
+them, 30 days (`retention.days`) after they were last seen. The requests behind
+them are real and are part of the machine's totals.
+
+If such names keep turning up in the short periods after the upgrade, they are in
+the `servername` field itself. Look at one of the log lines.
+
+### A site is missing from the Site menu
+
+The menu follows the Period buttons: it holds the sites that had at least one
+request in that period. A site nobody visited in the last 15 minutes is not offered
+for "15 min". Pick a longer period and it is there again. If it is missing from
+"30 d" as well, the server has not received a request for it in 30 days, or its log
+is not among the files the client follows (see "System charts are there, but no
+requests").
 
 ### Numbers look too low on a very busy machine
 

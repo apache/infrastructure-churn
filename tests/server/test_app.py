@@ -67,7 +67,8 @@ async def test_nothing_of_the_dashboard_is_served_without_a_login(server):
     assert page.status_code in (302, 303, 307)
     assert "/auth" in page.headers["Location"]
     for path in ("/static/js/dashboard.js", "/static/css/dashboard.css", "/api/overview", "/api/me",
-                 "/api/admin/clients", "/api/findings", "/api/health", "/api/tables", "/api/origins"):
+                 "/api/admin/clients", "/api/findings", "/api/health", "/api/tables", "/api/origins",
+                 "/api/sites"):
         response = await client.get(path, headers=API, scheme="https")
         assert response.status_code in (401, 403), path
         assert b"Churn" not in await response.get_data()
@@ -76,7 +77,8 @@ async def test_nothing_of_the_dashboard_is_served_without_a_login(server):
 async def test_a_login_without_root_gets_nothing(server):
     client = server.app.test_client()
     await login(client, server.app, "alice", root=False)
-    for path in ("/", "/static/js/dashboard.js", "/api/overview", "/api/admin/clients", "/api/origins"):
+    for path in ("/", "/static/js/dashboard.js", "/api/overview", "/api/admin/clients", "/api/origins",
+                 "/api/sites"):
         response = await client.get(path, headers=API, scheme="https")
         assert response.status_code == 403, path
     response = await client.post("/api/admin/clients/" + "0" * 64 + "/approve", headers={**API, **ADMIN},
@@ -172,6 +174,13 @@ async def test_register_wait_approve_and_send(dev_server):
     accepted = await client.post(wire.PATH_DATA, data=body, headers=headers)
     assert accepted.status_code == 202
     assert server.pool.depth() == 1
+
+    # The Site menu is asked for per period. Nothing has been stored for this machine
+    # yet, so it is empty, but a period that does not exist is turned away.
+    menu = await (await client.get(f"/api/sites?client={cid}&range=6h")).get_json()
+    assert menu == {"range": "6h", "sites": []}
+    assert (await client.get(f"/api/sites?client={cid}&range=1y")).status_code == 400
+    assert (await client.get("/api/sites?client=" + "0" * 64)).status_code == 404
 
 
 async def test_deny_suspend_and_remove(dev_server):

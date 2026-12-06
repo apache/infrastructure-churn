@@ -619,7 +619,9 @@ There are five views.
   processing time percentiles, status classes, errors, unique clients, traffic),
   request origins by AS, prefix and address, user agents, and the most requested and
   slowest paths. The Site menu lists the virtual hosts the machine's logs name in
-  their `servername` field.
+  their `servername` field, and of those only the ones that had requests in the
+  period you are looking at. A site that is missing from the menu was quiet in that
+  period; pick a longer one to find it.
 - **Findings** lists what the detection rules turned up, currently and in the past.
 - **Clients** is the list of approved machines, where they are renamed, suspended
   and removed.
